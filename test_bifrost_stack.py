@@ -60,8 +60,9 @@ class StackTests(unittest.TestCase):
     def test_render(self):
         url = 'http://127.0.0.1:9123'
         config = bf.render_bifrost_config(self.spec, url)
-        self.assertEqual(config['client'], dict(disable_content_logging=True, enable_logging=True,
-                                                enforce_governance_header=True))
+        self.assertEqual(config['client'], dict(
+            disable_content_logging=True, enable_logging=True, enforce_governance_header=True,
+            allowed_origins=['http://127.0.0.1:8080', 'http://localhost:8080']))
         self.assertEqual(config['framework']['pricing'], dict(pricing_url=url + '/pricing.json',
             model_parameters_url=url + '/params.json', mcp_library_sync_interval=0, live_models_sync_interval=0))
         self.assertNotIn('MAIN_SWAP_KEY', json.dumps(config))
@@ -230,6 +231,12 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
                                  {'ok': True, 'action': 'save-admin'})
                 self.assertEqual((path.parent / 'admin-user.txt').read_text(), 'admin')
                 self.assertNotIn(b'fixture-pass', (path.parent / 'admin-pass.dpapi').read_bytes())
+                stack_out = subprocess.check_output(cmd + [
+                    '-File', str(ROOT / 'Stack.ps1'), '-Action', 'status', '-DataDir', tmp, '-Json'
+                ], timeout=25)
+                stack_status = json.loads(stack_out.decode())
+                self.assertFalse(stack_status['llama_swap']['online'])
+                self.assertFalse(stack_status['bifrost']['running'])
 
 
 if __name__ == '__main__':

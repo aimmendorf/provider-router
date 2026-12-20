@@ -3,6 +3,17 @@
 Windows PowerShell 5.1 or PowerShell 7 on Windows, Python 3.10+ with SQLite.
 No pip packages required. Run commands from this directory.
 
+## Quick start (full local stack)
+
+```powershell
+.\Stack.ps1 start                # starts llama-swap (:8090) + Bifrost (:8080, OfflineMetadata)
+.\Stack.ps1 status -Json         # combined live health
+.\Stack.ps1 restart              # clean stop + start
+.\Stack.ps1 stop                 # unloads GPU models and stops both daemons
+.\Stack.ps1 install-logon-task   # optional: auto-start at Windows logon (current user)
+.\Stack.ps1 remove-logon-task    # remove the logon task
+```
+
 ## Track 1: usage dashboard
 
 ```powershell

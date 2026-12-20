@@ -113,12 +113,14 @@ def validate_spec(spec: dict):
 
 def render_bifrost_config(spec: dict, metadata_url=None):
     validate_spec(spec)
+    port = spec['gateway']['port']
+    origins = [f'http://127.0.0.1:{port}', f'http://localhost:{port}']
     pricing: dict = dict(mcp_library_sync_interval=0, live_models_sync_interval=0)
     if metadata_url:
         base = normalize_bare_origin(metadata_url)
         require(urlsplit(base).hostname in LOOPBACK, 'Local metadata required')
         pricing.update(pricing_url=base + '/pricing.json', model_parameters_url=base + '/params.json')
-    return dict(client={k: True for k in FLAGS}, framework=dict(pricing=pricing))
+    return dict(client=dict({k: True for k in FLAGS}, allowed_origins=origins), framework=dict(pricing=pricing))
 
 
 def _admin():
