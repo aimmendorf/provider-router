@@ -1,0 +1,20 @@
+{
+  "ollama_url": "http://127.0.0.1:11434",
+  "local_servers": [
+    {
+      "id": "local-vulkan",
+      "title": "Local GPU Server (llama-server / Vulkan)",
+      "ports": [5001, 8080],
+      "gguf_dir": "~/models/gguf",
+      "eval_pool": "local-main"
+    }
+  ],
+  "passive_workers": [
+    {
+      "id": "local-remote",
+      "title": "Secondary LAN GPU Worker",
+      "detail": "shared worker (passive; never auto-probed)",
+      "eval_pool": "local-remote"
+    }
+  ]
+}

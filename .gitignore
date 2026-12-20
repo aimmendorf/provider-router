@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.dpapi
+*.sqlite3
+*.sqlite3-*
+*.jsonl
+.env
+*.private.*
+local-hosts.json
+.vscode/
+.idea/
