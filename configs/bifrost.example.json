@@ -1,0 +1,90 @@
+{
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "enable_logging": true,
+    "disable_content_logging": true,
+    "enforce_governance_header": true,
+    "pricing_cache_dir": "cache"
+  },
+  "providers": {
+    "local-llama-swap": {
+      "tier": "local",
+      "base_provider_type": "openai",
+      "network_config": {
+        "base_url": "http://127.0.0.1:8090",
+        "max_retries": 0
+      },
+      "supports_responses": true,
+      "api_key_env": "MAIN_SWAP_KEY",
+      "allowed_models": [
+        "*"
+      ]
+    },
+    "openrouter-free": {
+      "tier": "free-cloud",
+      "base_provider_type": "openai",
+      "network_config": {
+        "base_url": "https://openrouter.ai/api",
+        "max_retries": 0
+      },
+      "allowed_models": [
+        "openrouter/free"
+      ],
+      "api_key_source": {
+        "freepool_dpapi": "openrouter"
+      }
+    },
+    "groq-free": {
+      "tier": "free-cloud",
+      "base_provider_type": "openai",
+      "network_config": {
+        "base_url": "https://api.groq.com/openai",
+        "max_retries": 0
+      },
+      "allowed_models": [
+        "openai/gpt-oss-20b"
+      ],
+      "api_key_source": {
+        "freepool_dpapi": "groq"
+      }
+    },
+    "nvidia-free": {
+      "tier": "free-cloud",
+      "base_provider_type": "openai",
+      "network_config": {
+        "base_url": "https://integrate.api.nvidia.com",
+        "max_retries": 0
+      },
+      "allowed_models": [
+        "nvidia/nemotron-3.5-lightning-30b-a3b"
+      ],
+      "api_key_source": {
+        "freepool_dpapi": "nvidia"
+      }
+    }
+  },
+  "virtual_keys": {
+    "local-only": {
+      "tier": "local",
+      "allowed_providers": [
+        "local-llama-swap"
+      ]
+    },
+    "free-cloud": {
+      "tier": "free-cloud",
+      "allowed_providers": [
+        "openrouter-free",
+        "groq-free",
+        "nvidia-free"
+      ],
+      "allowed_models": [
+        "openrouter/free",
+        "openai/gpt-oss-20b",
+        "nvidia/nemotron-3.5-lightning-30b-a3b"
+      ],
+      "request_max_limit": 10,
+      "request_reset_duration": "1h"
+    }
+  }
+}

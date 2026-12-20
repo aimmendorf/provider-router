@@ -24,6 +24,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from bifrost_bootstrap import parse_prometheus_metrics
+
 DEFAULT_LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local")))
 
 
@@ -2783,6 +2785,8 @@ def load_local_hosts_config(config_path: Path | None) -> dict[str, Any]:
             }
         ],
         "passive_workers": [],
+        "llama_swap": None,
+        "bifrost": None,
     }
     if not config_path or not config_path.exists():
         return default_cfg
@@ -2795,17 +2799,165 @@ def load_local_hosts_config(config_path: Path | None) -> dict[str, Any]:
             "ollama_url": str(ollama_raw or "").strip().rstrip("/"),
             "local_servers": list(raw.get("local_servers") or []),
             "passive_workers": list(raw.get("passive_workers") or []),
+            "llama_swap": raw.get("llama_swap") if isinstance(raw.get("llama_swap"), dict) else None,
+            "bifrost": raw.get("bifrost") if isinstance(raw.get("bifrost"), dict) else None,
         }
     except (OSError, ValueError):
         return default_cfg
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _local_origin(url):
+    match = re.fullmatch(r"http://(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?/?", str(url), re.I | re.ASCII)
+    if not match or not 0 < int(match[2] or 80) <= 65535:
+        return ""
+    return str(url).lower().rstrip("/").replace("localhost", "127.0.0.1")
+
+
+def _local_get(url, headers, timeout):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    return opener.open(urllib.request.Request(url, headers=headers), timeout=timeout)
+
+
+def _swap_snapshot(url, key):
+    headers = {"Authorization": "Bearer " + key}
+    with _local_get(url + "/running", headers, 0.8) as response:
+        running = json.load(response)["running"]
+    deadline = time.monotonic() + 0.8
+    with _local_get(url + "/api/events", headers, 0.8) as events:
+        while time.monotonic() < deadline:
+            line = events.readline(65536)
+            if not line:
+                break
+            if line.startswith(b"data:"):
+                event = json.loads(line[5:])
+                if event.get("type") == "pauseChanged":
+                    state = event["data"]
+                    if isinstance(state, str):
+                        state = json.loads(state)
+                    return dict(online=True, running=running, paused=state["paused"], paused_models=state.get("models"))
+    raise TimeoutError("Missing pause snapshot")
+
+
+def read_llama_swap_status(cfg_entry, live_data=None, *, no_network=False):
+    if cfg_entry is None and live_data is None:
+        return None
+    cfg = cfg_entry or {}
+    live = live_data or {}
+    url = _local_origin(cfg.get("url") or live.get("url"))
+    result: dict[str, Any] = dict(id="local-llama-swap", title=cfg.get("title") or live.get("title") or "llama-swap",
+                  url=url, loaded_models=[], status="offline", detail="offline")
+    if live_data is None:
+        if no_network:
+            return dict(result, status="unchecked", detail="not checked")
+        if not url:
+            return result
+        key = os.environ.get("MAIN_SWAP_KEY")
+        if not key:
+            return dict(result, status="auth_required", detail="configured (run via usage_dashboard.ps1 or set MAIN_SWAP_KEY)")
+        try:
+            live = _swap_snapshot(url, key)
+        except Exception:
+            return result  # Never forward server messages or request details.
+    if not live.get("online"):
+        return result
+    labels = []
+    running = live.get("running") or []
+    if not isinstance(running, list):
+        return result
+    for model in running:
+        if isinstance(model, str):
+            model = {"model": model}
+        if not isinstance(model, dict):
+            continue
+        name = model.get("model") or model.get("id") or model.get("name")
+        if not isinstance(name, str):
+            continue
+        result["loaded_models"].append(name)
+        ttl = model.get("ttl") if model.get("ttl") is not None else model.get("ttl_seconds")
+        labels.append(name + (f" (TTL {str(ttl).rstrip('s')}s)" if ttl is not None else ""))
+    if live.get("paused"):
+        paused = live.get("paused_models") or live.get("models") or []
+        if isinstance(paused, dict):
+            paused = [name for name, locked in paused.items() if locked]
+        names = ", ".join(labels or ([name for name in paused if isinstance(name, str)] if isinstance(paused, list) else []))
+        return dict(result, status="paused", detail="PAUSED (503 lock active)" + (": " + names if names else ""))
+    if labels:
+        return dict(result, status="loaded", detail="LOADED: " + ", ".join(labels))
+    return dict(result, status="idle", detail="idle (0 loaded)")
+
+
+_GATEWAY_FIELDS = {"success": "success", "provider_rate_limited_429": "provider_429",
+                   "policy_rate_limited_429": "policy_429", "other_errors": "other_errors",
+                   "input_tokens": "input_tokens", "output_tokens": "output_tokens"}
+
+
+def _gateway_rollup(metrics):
+    totals = dict.fromkeys(_GATEWAY_FIELDS, 0)
+    totals.update(providers_count=len(metrics), keys_up=0)
+    providers = []
+    for provider, models in sorted(metrics.items()):
+        # The parser repeats provider key health on every model and drops sample counts.
+        rows = list(models.values())
+        keys = max((row.get("keys_up") or 0 for row in rows), default=0)
+        totals["keys_up"] += keys
+        latency = [row["avg_upstream_latency_ms"] for row in rows if row.get("avg_upstream_latency_ms") is not None]
+        item: dict[str, Any] = dict(provider=provider, models=sorted(filter(None, models)), keys_up=keys,
+                    avg_upstream_latency_ms=sum(latency) / len(latency) if latency else None)
+        for field, alias in _GATEWAY_FIELDS.items():
+            item[alias] = sum(int(row.get(field, 0)) for row in rows)
+            totals[field] += item[alias]
+        providers.append(item)
+    return totals, providers
+
+
+def read_bifrost_gateway(cfg_entry, live_data=None, *, no_network=False):
+    if cfg_entry is None and live_data is None:
+        return None
+    cfg = cfg_entry or {}
+    wrapped = isinstance((live_data or {}).get("online"), bool)
+    meta = (live_data or {}) if wrapped else {}
+    url = _local_origin(cfg.get("url") or meta.get("url"))
+    result = dict(id="bifrost", title=cfg.get("title") or meta.get("title") or "Bifrost Gateway",
+                  url=url, status="offline", detail="offline", totals=_gateway_rollup({})[0], providers=[])
+    try:
+        if live_data is None:
+            if no_network:
+                return dict(result, status="unchecked", detail="not checked")
+            if not url:
+                return result
+            token = os.environ.get("BIFROST_SETUP_TOKEN")
+            if not token:
+                return dict(result, status="auth_required", detail="configured (run via usage_dashboard.ps1 or set BIFROST_SETUP_TOKEN)")
+            with _local_get(url + "/metrics", {"X-Bifrost-Setup-Token": token}, 1.0) as response:
+                metrics = parse_prometheus_metrics(response.read().decode("utf-8"))
+        elif wrapped:
+            if not meta["online"]:
+                return result
+            metrics = meta["metrics"]
+        else:
+            metrics = live_data
+        totals, providers = _gateway_rollup(metrics)
+    except Exception:
+        return result
+    detail = "online (0 requests)"
+    if any(totals[k] for k in ("success", "provider_rate_limited_429", "policy_rate_limited_429", "other_errors")):
+        detail = (f"online ({totals['success']} ok, {totals['provider_rate_limited_429']} prov-429, "
+                  f"{totals['policy_rate_limited_429']} pol-429, {totals['other_errors']} err, "
+                  f"{totals['input_tokens'] + totals['output_tokens']} tok)")
+    return dict(result, status="online", totals=totals, providers=providers, detail=detail)
+
+
 def read_local_endpoints(
     local_hosts_config: Path | None,
     eval_summary: dict[str, Any],
-    *, no_network: bool = False,
+    *, no_network: bool = False, llama_swap_live=None, config=None,
 ) -> list[dict[str, Any]]:
-    cfg = load_local_hosts_config(local_hosts_config)
+    cfg = config or load_local_hosts_config(local_hosts_config)
     local_list: list[dict[str, Any]] = []
 
     # 1. Ollama passive localhost check
@@ -2899,6 +3051,9 @@ def read_local_endpoints(
                 "detail": str(wk.get("detail") or "shared worker (passive; never auto-probed)"),
             }
         )
+    swap = read_llama_swap_status(cfg["llama_swap"], llama_swap_live, no_network=no_network)
+    if swap:
+        local_list.append(swap)
     return local_list
 
 
@@ -3014,6 +3169,8 @@ def collect_snapshot(
     force_cooldown: bool = False,
     openrouter_live: dict[str, Any] | None = None,
     rate_since_utc: str | None = None,
+    llama_swap_live: dict[str, Any] | None = None,
+    bifrost_live: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = utc_now()
     con = open_db(db_path)
@@ -3176,7 +3333,10 @@ def collect_snapshot(
             now=now,
             eval_jsonl_file=eval_jsonl_file,
         )
-        local_hw = read_local_endpoints(local_hosts_config, eval_summary, no_network=no_network)
+        config = load_local_hosts_config(local_hosts_config)
+        local_hw = read_local_endpoints(local_hosts_config, eval_summary, no_network=no_network,
+                                        llama_swap_live=llama_swap_live, config=config)
+        gateway = read_bifrost_gateway(config["bifrost"], bifrost_live, no_network=no_network)
         model_perf = build_model_performance(history_db, freepool_dir, calibrations, eval_jsonl_file=eval_jsonl_file)
 
         # Build flat calibration matrix rows (all normalized to weekly capacity!) + per-bill subscription rollups
@@ -3255,6 +3415,7 @@ def collect_snapshot(
             "paid": paid_pools,
             "free": freepool,
             "local": local_hw,
+            "gateway": gateway,
             "calibration_matrix": matrix_rows,
             "subscription_rollups": sub_rollups,
             "model_performance": model_perf,
@@ -3279,7 +3440,20 @@ def main() -> int:
     ap.add_argument("--force-cooldown", action="store_true")
     ap.add_argument("--rate-since", default=None)
     ap.add_argument("--openrouter-live-json", default=None)
+    ap.add_argument("--llama-swap-live-json", default=os.environ.get("PROVIDER_ROUTER_LLAMA_SWAP_LIVE_JSON"))
+    ap.add_argument("--bifrost-live-json", default=os.environ.get("PROVIDER_ROUTER_BIFROST_LIVE_JSON"))
     args = ap.parse_args()
+
+    def live_object(raw):
+        if not raw:
+            return None
+        try:
+            value = json.loads(raw)
+            if isinstance(value, dict):
+                return value
+        except ValueError:
+            pass
+        return {"online": False}
 
     provs = [s.strip() for s in args.providers.split(",") if s.strip()] or None
     or_live = None
@@ -3307,6 +3481,8 @@ def main() -> int:
         no_network=args.no_network,
         force_cooldown=args.force_cooldown,
         openrouter_live=or_live,
+        llama_swap_live=live_object(args.llama_swap_live_json),
+        bifrost_live=live_object(args.bifrost_live_json),
         rate_since_utc=args.rate_since,
     )
     print(json.dumps(snap))

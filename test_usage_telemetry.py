@@ -1,16 +1,197 @@
 """Independent unit tests for usage_telemetry.py (dynamic coupling & token calibration)."""
 
+import http.server
 import io
 import os
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import usage_telemetry as ut
+
+
+class TestLocalTelemetry(unittest.TestCase):
+    origin = {"url": "http://127.0.0.1:8090"}
+    metrics = ut.parse_prometheus_metrics('''
+bifrost_success_requests_total{provider="foo",model="m"} 3
+bifrost_input_tokens_total{provider="foo",model="m"} 101
+bifrost_output_tokens_total{provider="foo",model="n"} 20
+bifrost_error_requests_total{provider="foo",model="m",status_code="429",error_type="provider_rate_limited"} 1
+bifrost_error_requests_total{provider="foo",model="n",status_code="429",error_type="policy_rate_limited"} 2
+bifrost_error_requests_total{provider="foo",model="n",status_code="500"} 4
+bifrost_upstream_latency_seconds_sum{provider="foo",model="m"} 0.3
+bifrost_upstream_latency_seconds_count{provider="foo",model="m"} 3
+bifrost_provider_key_up{provider="foo",key_name="hidden"} 1''')
+
+    def test_swap_states(self):
+        self.assertIsNone(ut.read_llama_swap_status(None))
+        with patch.object(ut, "_local_get") as get:
+            for live, status, detail in [
+                ({"paused": True, "paused_models": {"qwen9": True}}, "paused", "PAUSED (503 lock active): qwen9"),
+                ({"running": [{"model": "qwen9", "ttl": 30}]}, "loaded", "LOADED: qwen9 (TTL 30s)"),
+                ({"running": []}, "idle", "idle (0 loaded)"),
+                ({"online": False, "error": "private"}, "offline", "offline"),
+            ]:
+                result = ut.read_llama_swap_status(self.origin, {"online": True, **live})
+                self.assertEqual((result["status"], result["detail"]), (status, detail))
+                self.assertEqual(result["loaded_models"], ["qwen9"] if status == "loaded" else [])
+                self.assertNotIn("private", str(result))
+            get.assert_not_called()
+
+    def test_gateway_states(self):
+        self.assertIsNone(ut.read_bifrost_gateway(None))
+        gateway = ut.read_bifrost_gateway(None, self.metrics)
+        self.assertEqual(gateway, ut.read_bifrost_gateway(None, {"online": True, "metrics": self.metrics}))
+        self.assertEqual(gateway["totals"], dict(success=3, input_tokens=101, output_tokens=20, keys_up=1,
+            providers_count=1, provider_rate_limited_429=1, policy_rate_limited_429=2, other_errors=4))
+        self.assertEqual(gateway["providers"], [dict(provider="foo", models=["m", "n"], keys_up=1,
+            avg_upstream_latency_ms=100, success=3, input_tokens=101, output_tokens=20,
+            provider_429=1, policy_429=2, other_errors=4)])
+        self.assertNotIn("hidden", str(gateway))
+        offline = ut.read_bifrost_gateway(None, {"online": False, "error": "private"})
+        self.assertEqual(offline["status"], "offline")
+        self.assertNotIn("private", str(offline))
+        self.assertEqual(ut.read_bifrost_gateway(None, {})["detail"], "online (0 requests)")
+
+    def test_poll_guards(self):
+        with patch.object(ut, "_local_get") as get, patch.dict(os.environ, clear=True):
+            for reader in (ut.read_llama_swap_status, ut.read_bifrost_gateway):
+                self.assertEqual(reader(self.origin)["status"], "auth_required")
+            os.environ.update(MAIN_SWAP_KEY="fixture", BIFROST_SETUP_TOKEN="fixture")
+            for reader in (ut.read_llama_swap_status, ut.read_bifrost_gateway):
+                self.assertEqual(reader(self.origin, no_network=True)["status"], "unchecked")
+                for host in ("example.org", "localhost.example", "localhost@remote", "127.0.0.1/path", "[::1]:99999"):
+                    self.assertEqual(reader({"url": "http://" + host})["status"], "offline")
+            get.assert_not_called()
+
+    def test_direct_snapshots(self):
+        event = json.dumps({"type": "pauseChanged", "data": json.dumps({"paused": True})})
+        responses = [io.BytesIO(b'{"running":[{"model":"a"}]}'),
+                     io.BytesIO(('data: {"type":"ping"}\n\ndata: ' + event + '\n').encode()),
+                     io.BytesIO(b'bifrost_success_requests_total{provider="p",model="a"} 3')]
+        with patch.object(ut, "_local_get", side_effect=responses) as get, patch.dict(
+                os.environ, MAIN_SWAP_KEY="fixture", BIFROST_SETUP_TOKEN="fixture"):
+            self.assertEqual(ut.read_llama_swap_status(self.origin)["status"], "paused")
+            self.assertEqual(ut.read_bifrost_gateway(self.origin)["totals"]["success"], 3)
+            self.assertEqual([c.args[0].split('/')[-1] for c in get.call_args_list], ["running", "events", "metrics"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI worker")
+    def test_worker_loopback_only(self):
+        # Exercise the worker's local-only stage without starting paid or catalog polls.
+        calls = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                calls.append((self.path, self.headers.get("Authorization") == "Bearer swap-fixture",
+                              self.headers.get("X-Bifrost-Setup-Token") == "gateway-fixture"))
+                body = {
+                    "/running": '{"running":[{"model":"coder","ttl":30,"private":"discard"}]}',
+                    "/api/events": 'data: ' + json.dumps({"type": "pauseChanged", "data": json.dumps({"paused": True})}) + '\n\n',
+                    "/metrics": 'bifrost_success_requests_total{provider="p",model="a"} 3\n',
+                }[self.path].encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        root = Path(__file__).resolve().parent
+        script = r"""
+$ErrorActionPreference = 'Stop'
+$DataDir = $env:FIXTURE_DIR
+$TelemetryPy = (Resolve-Path usage_telemetry.py).Path
+$PythonExe = $env:FIXTURE_PYTHON
+foreach ($pair in @(@('llama-swap\api-key.dpapi','swap-fixture'),@('bifrost\setup-token.dpapi','gateway-fixture'))) {
+    $sealed = ConvertFrom-SecureString (ConvertTo-SecureString $pair[1] -AsPlainText -Force)
+    [IO.File]::WriteAllText((Join-Path $DataDir $pair[0]),$sealed)
+}
+$source = Get-Content usage_dashboard.ps1 -Raw
+$start = $source.IndexOf('function Read-Swap(')
+$end = $source.IndexOf('$proc = New-Object System.Diagnostics.Process', $start)
+$stage = [scriptblock]::Create($source.Substring($start,$end-$start))
+$psi = [Diagnostics.ProcessStartInfo]::new()
+$NoNetwork = $true
+& $stage
+if ($psi.EnvironmentVariables['PROVIDER_ROUTER_LLAMA_SWAP_LIVE_JSON'] -or $psi.EnvironmentVariables['PROVIDER_ROUTER_BIFROST_LIVE_JSON']) { throw 'Offline poll' }
+$NoNetwork = $false
+& $stage
+$psi.EnvironmentVariables['PROVIDER_ROUTER_LLAMA_SWAP_LIVE_JSON']
+$psi.EnvironmentVariables['PROVIDER_ROUTER_BIFROST_LIVE_JSON']
+"""
+        with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            entry = {"url": f"http://localhost:{server.server_port}"}
+            (Path(tmp) / "llama-swap").mkdir()
+            (Path(tmp) / "bifrost").mkdir()
+            (Path(tmp) / "local-hosts.json").write_text(json.dumps(dict(llama_swap=entry, bifrost=entry)))
+            env = dict(os.environ, FIXTURE_DIR=tmp, FIXTURE_PYTHON=sys.executable)
+            for key in ("MAIN_SWAP_KEY", "BIFROST_SETUP_TOKEN", "PROVIDER_ROUTER_LLAMA_SWAP_LIVE_JSON",
+                        "PROVIDER_ROUTER_BIFROST_LIVE_JSON"):
+                env.pop(key, None)
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                output = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                                 cwd=root, env=env, timeout=20)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(calls, [("/running", True, False), ("/api/events", True, False), ("/metrics", False, True)])
+        self.assertNotIn(b"-fixture", output)
+        self.assertNotIn(b"discard", output)
+        swap, gateway = map(json.loads, output.splitlines())
+        self.assertTrue(swap["paused"])
+        self.assertEqual(swap["running"][0]["model"], "coder")
+        self.assertEqual(gateway["metrics"]["p"]["a"]["success"], 3)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell parser")
+    def test_powershell_sources(self):
+        root = Path(__file__).resolve().parent
+        for script in root.glob("*.ps1"):
+            self.assertTrue(script.read_bytes().isascii(), script.name)
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", r"""
+$ErrorActionPreference = 'Stop'
+foreach ($file in Get-ChildItem *.ps1) {
+    $tokens = $errors = $null
+    $null = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw "Parse error: $file" }
+}
+"""], cwd=root, check=True, timeout=20)
+
+    def test_offline_cli_and_dashboard(self):
+        root = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {"llama_swap": self.origin, "bifrost": {"url": "http://[::1]:8080"}, "ollama_url": None}
+            (Path(tmp) / "local-hosts.json").write_text(json.dumps(cfg), encoding="utf8")
+            env = os.environ.copy()
+            for name in ("PROVIDER_ROUTER_LLAMA_SWAP_LIVE_JSON", "PROVIDER_ROUTER_BIFROST_LIVE_JSON"):
+                env.pop(name, None)
+            cli = [sys.executable, "-B", str(root / "usage_telemetry.py"), "--no-network", "--data-dir", tmp]
+            snap = json.loads(subprocess.check_output(cli, env=env, timeout=40))
+            self.assertEqual(snap["local"][-1]["status"], "unchecked")
+            self.assertEqual(snap["gateway"]["status"], "unchecked")
+            swap = json.dumps({"online": True, "paused": True})
+            gateway = json.dumps(self.metrics)
+            snap = json.loads(subprocess.check_output(cli + ["--llama-swap-live-json", swap,
+                "--bifrost-live-json", gateway], env=env, timeout=40))
+            self.assertEqual(snap["gateway"]["totals"]["success"], 3)
+            self.assertEqual(snap["local"][-1]["status"], "paused")
+            if os.name != "nt":
+                return
+            env.update(PROVIDER_ROUTER_LLAMA_SWAP_LIVE_JSON=swap, PROVIDER_ROUTER_BIFROST_LIVE_JSON=gateway)
+            output = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                "Bypass", "-File", str(root / "usage_dashboard.ps1"), "-DataDir", tmp, "-Once", "-NoColor",
+                "-Ascii", "-NoNetwork"], env=env, timeout=45)
+            for label in (b"PAUSED", b"Bifrost Gateway", b"Gateway: online", b"1 prov-429", b"2 pol-429"):
+                self.assertIn(label, output)
 
 
 class TestDataPaths(unittest.TestCase):

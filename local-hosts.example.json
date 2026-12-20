@@ -4,7 +4,7 @@
     {
       "id": "local-vulkan",
       "title": "Local GPU Server (llama-server / Vulkan)",
-      "ports": [5001, 8080],
+      "ports": [5001, 8081],
       "gguf_dir": "~/models/gguf",
       "eval_pool": "local-main"
     }
@@ -16,5 +16,13 @@
       "detail": "shared worker (passive; never auto-probed)",
       "eval_pool": "local-remote"
     }
-  ]
+  ],
+  "llama_swap": {
+    "url": "http://127.0.0.1:8090",
+    "title": "llama-swap (Local GPU Lifecycle)"
+  },
+  "bifrost": {
+    "url": "http://127.0.0.1:8080",
+    "title": "Bifrost Gateway"
+  }
 }

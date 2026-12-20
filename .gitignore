@@ -9,3 +9,10 @@ __pycache__/
 local-hosts.json
 .vscode/
 .idea/
+*.sqlite
+*.pid
+*.log
+configs/*.yaml
+!configs/*.example.yaml
+configs/*.json
+!configs/*.example.json

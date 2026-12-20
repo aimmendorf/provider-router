@@ -1,0 +1,43 @@
+# llama-swap v285. Copy to <DataDir>/llama-swap/config.yaml.
+# Use forward slashes on Windows. Set LLAMA_SERVER_EXE and GGUF_DIR;
+# LlamaSwap.ps1 supplies MAIN_SWAP_KEY and defaults LLAMA_SWAP_STORE_PATH.
+# Keep the store on persistent local disk so pause locks survive restarts.
+apiKeys: ["${env.MAIN_SWAP_KEY}"]
+store:
+  path: "${env.LLAMA_SWAP_STORE_PATH}"
+performance:
+  disabled: true
+globalTTL: 30
+unloadTimeout: 10
+models:
+  qwen9:
+    cmd: >-
+      "${env.LLAMA_SERVER_EXE}" --host 127.0.0.1 --port ${PORT} --alias qwen9
+      -m "${env.GGUF_DIR}/Qwen_Qwen3.5-9B-Q6_K.gguf"
+      --ctx-size 4096 --parallel 1 --fit on --fit-target 2048 --no-webui
+  coder:
+    cmd: >-
+      "${env.LLAMA_SERVER_EXE}" --host 127.0.0.1 --port ${PORT} --alias coder
+      -m "${env.GGUF_DIR}/coder.gguf" --no-webui
+  # In a flat folder like Downloads/kcpp, explicitly pair the matching
+  # mmproj with its vision model; never pick the first projector by glob.
+  # Add vision to main.members when enabling. --no-webui disables the backend
+  # UI; use --reasoning-budget 0 only for models that support it.
+  # vision:
+  #   cmd: >-
+  #     "${env.LLAMA_SERVER_EXE}" --host 127.0.0.1 --port ${PORT} --alias vision
+  #     -m "${env.GGUF_DIR}/vision.gguf" --mmproj "${env.GGUF_DIR}/vision-mmproj.gguf"
+  #     --reasoning-budget 0 --no-webui
+routing:
+  router:
+    use: group
+    settings:
+      groups:
+        main: {swap: true, exclusive: true, members: [qwen9, coder]}
+# Optional LAN peer. Provision a separate inference-only key on the peer.
+# peers:
+#   lan-peer:
+#     proxy: "https://lan-peer:8090"
+#     apiKey: "${env.PEER_INFERENCE_KEY}"
+#     models: [small]
+#     timeouts: {connect: 3, responseHeader: 90}

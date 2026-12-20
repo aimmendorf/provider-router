@@ -4,6 +4,7 @@ param(
     [int]$MinMinutes = 3,         # minimum time span covered before showing a rate
     [int]$WindowMinutes = 60,     # rolling history window (minutes) for burn rate
     [string[]]$Providers = @(),   # filter paid providers: agy, codex, google, anthropic
+    [switch]$NoNetwork,           # use only local history and supplied snapshots
     [switch]$Once,                # poll once, render dashboard, and exit
     [switch]$Json,                # poll once, output full telemetry JSON, and exit
     [switch]$ExpandAll,           # start with all categories & endpoint drawers expanded
@@ -145,7 +146,7 @@ $script:FreePoolDir = Join-Path $script:DataDir 'FreePool'
 # and invokes usage_telemetry.py for all CLI/SQLite/calibration aggregation.
 # ---------------------------------------------------------------------------
 $PollWorkerScript = @'
-param($PythonExe, $TelemetryPy, $ProvidersCsv, $WindowMinutes, $MinPoints, $MinMinutes, $FreePoolDir, $DataDir, $RateSinceUtc, $ForceCooldown)
+param($PythonExe, $TelemetryPy, $ProvidersCsv, $WindowMinutes, $MinPoints, $MinMinutes, $FreePoolDir, $DataDir, $RateSinceUtc, $ForceCooldown, $NoNetwork)
 
 $ErrorActionPreference = 'Stop'
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -153,7 +154,7 @@ $sw = [System.Diagnostics.Stopwatch]::StartNew()
 # Optional zero-cost read-only OpenRouter key metadata check (never sends inference, discards key immediately)
 $orLiveJson = $null
 $orKeyFile = Join-Path $FreePoolDir 'openrouter.dpapi'
-if (Test-Path -LiteralPath $orKeyFile) {
+if (!$NoNetwork -and (Test-Path -LiteralPath $orKeyFile)) {
     $cred = $null
     try {
         $cred = [pscredential]::new('api', (ConvertTo-SecureString ([IO.File]::ReadAllText($orKeyFile))))
@@ -184,6 +185,7 @@ if (Test-Path -LiteralPath $orKeyFile) {
 $argList = New-Object System.Collections.Generic.List[string]
 $argList.Add('-B')
 $argList.Add("`"$TelemetryPy`"")
+if ($NoNetwork) { $argList.Add('--no-network') }
 $argList.Add('--data-dir')
 # Double terminal backslashes before the closing Windows argument quote.
 $argList.Add('"' + ($DataDir -replace '(\\+)$', '$1$1') + '"')
@@ -213,6 +215,126 @@ if ($orLiveJson) {
     $psi.EnvironmentVariables['PROVIDER_ROUTER_OPENROUTER_LIVE_JSON'] = $orLiveJson
 }
 
+function Read-Swap($origin, $path, $key) {
+    $request = [Net.HttpWebRequest]::Create($origin + $path)
+    $request.Proxy = $null
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = 800
+    $request.ReadWriteTimeout = 800
+    $request.Headers['Authorization'] = 'Bearer ' + $key
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $response = $request.GetResponse()
+    try {
+        if ([int]$response.StatusCode -ne 200) { throw 'Unexpected status' }
+        $reader = [IO.StreamReader]::new($response.GetResponseStream())
+        try {
+            if ($path -eq '/running') { return ConvertFrom-Json $reader.ReadToEnd() }
+            while ($clock.ElapsedMilliseconds -lt 800) {
+                $lineTask = $reader.ReadLineAsync()
+                if (!$lineTask.Wait([Math]::Max(1, 800 - [int]$clock.ElapsedMilliseconds))) { break }
+                $line = $lineTask.Result
+                if ($null -eq $line) { break }
+                if (!$line.StartsWith('data:')) { continue }
+                $eventData = ConvertFrom-Json $line.Substring(5)
+                if ($eventData.type -eq 'pauseChanged') {
+                    if ($eventData.data -is [string]) { return ConvertFrom-Json $eventData.data }
+                    return $eventData.data
+                }
+            }
+            throw 'No pause snapshot'
+        } finally { $reader.Dispose() }
+    } finally { $response.Dispose() }
+}
+
+function Read-Gateway($origin, $token) {
+    $bootstrapPy = Join-Path (Split-Path -Parent $TelemetryPy) 'bifrost_bootstrap.py'
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $PythonExe
+    $info.Arguments = "-B `"$bootstrapPy`" scrape-metrics --base-url $origin"
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.EnvironmentVariables.Remove('MAIN_SWAP_KEY')
+    $info.EnvironmentVariables['BIFROST_SETUP_TOKEN'] = $token
+    $child = [Diagnostics.Process]::Start($info)
+    try {
+        $outputTask = $child.StandardOutput.ReadToEndAsync()
+        $null = $child.StandardError.ReadToEndAsync()
+        if (!$child.WaitForExit(3500)) {
+            $child.Kill(); $child.WaitForExit()
+            throw 'Metrics timeout'
+        }
+        if ($child.ExitCode) { throw 'Metrics unavailable' }
+        return $outputTask.GetAwaiter().GetResult().Trim()
+    } finally { $child.Dispose() }
+}
+
+function Set-LocalSnapshot($entry, $isSwap) {
+    if (!$entry) { return }
+    if ($isSwap) {
+        $variable = 'PROVIDER_ROUTER_LLAMA_SWAP_LIVE_JSON'
+        $secretPath = 'llama-swap\api-key.dpapi'
+        $key = $env:MAIN_SWAP_KEY
+    } else {
+        $variable = 'PROVIDER_ROUTER_BIFROST_LIVE_JSON'
+        $secretPath = 'bifrost\setup-token.dpapi'
+        $key = $env:BIFROST_SETUP_TOKEN
+    }
+    if ($psi.EnvironmentVariables[$variable]) { return }
+    $origin = [string]$entry.url
+    if ($origin -cmatch '[^\x00-\x7F]') { return }
+    if ($origin -notmatch '\Ahttp://(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?/?\z') { return }
+    if ($Matches[2] -and ([int]$Matches[2] -lt 1 -or [int]$Matches[2] -gt 65535)) { return }
+    $origin = $origin.TrimEnd('/').ToLowerInvariant().Replace('localhost','127.0.0.1')
+    $cred = $null
+    try {
+        if (!$key) {
+            $file = Join-Path $DataDir $secretPath
+            if (!(Test-Path -LiteralPath $file)) { return }
+            $cred = [pscredential]::new('api', (ConvertTo-SecureString ([IO.File]::ReadAllText($file))))
+            $key = $cred.GetNetworkCredential().Password
+        }
+        if (!$key) { return }
+        $live = @{online=$true; url=$origin; title=$entry.title}
+        if ($isSwap) {
+            $state = Read-Swap $origin '/running' $key
+            $pause = Read-Swap $origin '/api/events' $key
+            $live.running = @(foreach ($model in $state.running) {
+                if ($model -is [string]) { $model }
+                else { $model | Select-Object model,id,name,ttl,ttl_seconds }
+            })
+            $live.paused = [bool]$pause.paused
+            $live.paused_models = @(foreach ($property in $pause.models.PSObject.Properties) {
+                if ($property.Value -eq $true) { $property.Name }
+            })
+            $json = ConvertTo-Json $live -Compress -Depth 6
+        } else {
+            # Preserve empty model labels, which ConvertFrom-Json rejects on PS 5.1.
+            $metrics = Read-Gateway $origin $key
+            $json = (ConvertTo-Json $live -Compress).TrimEnd('}') + ',"metrics":' + $metrics + '}'
+        }
+        $psi.EnvironmentVariables[$variable] = $json
+    } catch {
+        $psi.EnvironmentVariables[$variable] = (@{online=$false; url=$origin; title=$entry.title; error='offline'} | ConvertTo-Json -Compress)
+    } finally {
+        if ($cred) { $cred.Password.Dispose() }
+        $key = $null
+    }
+}
+
+$psi.EnvironmentVariables.Remove('MAIN_SWAP_KEY')
+$psi.EnvironmentVariables.Remove('BIFROST_SETUP_TOKEN')
+$hostsFile = Join-Path $DataDir 'local-hosts.json'
+if (!$NoNetwork -and (Test-Path -LiteralPath $hostsFile)) {
+    try { $config = ConvertFrom-Json ([IO.File]::ReadAllText($hostsFile)) }
+    catch { $config = $null }
+    if ($config) {
+        Set-LocalSnapshot $config.llama_swap $true
+        Set-LocalSnapshot $config.bifrost $false
+    }
+}
+
 $proc = New-Object System.Diagnostics.Process
 $proc.StartInfo = $psi
 [void]$proc.Start()
@@ -220,7 +342,7 @@ $outTask = $proc.StandardOutput.ReadToEndAsync()
 $errTask = $proc.StandardError.ReadToEndAsync()
 $exited = $proc.WaitForExit(35000)
 if (-not $exited) {
-    try { $proc.Kill() } catch {}
+    try { $proc.Kill(); $proc.WaitForExit() } catch {}
     $sw.Stop()
     return @{ ok = $false; data = $null; raw = ''; err = 'telemetry poll timed out after 35s'; elapsedMs = [int]$sw.ElapsedMilliseconds }
 }
@@ -426,6 +548,7 @@ function Start-Poll([switch]$ForceCooldown) {
     [void]$ps.AddArgument($script:DataDir)
     [void]$ps.AddArgument($rateSinceUtc)
     [void]$ps.AddArgument([bool]$ForceCooldown)
+    [void]$ps.AddArgument([bool]$NoNetwork)
     $pollState.ps = $ps
     $pollState.handle = $ps.BeginInvoke()
     $pollState.inFlight = $true
@@ -536,6 +659,15 @@ function Render-Dashboard([datetime]$now) {
 
     $sBits = New-Object System.Collections.Generic.List[string]
     $sBits.Add($pollTxt)
+    $gateway = Get-Prop $data 'gateway'
+    if ($gateway) {
+        $badge = $gateway.status
+        if ($badge -eq 'online') {
+            $gt = $gateway.totals
+            $badge += " ($($gt.success) ok, $($gt.provider_rate_limited_429 + $gt.policy_rate_limited_429) 429)"
+        }
+        $sBits.Add("Gateway: $badge")
+    }
     $sBits.Add("Paid: $($C.Green)$paidOk ok$($C.Reset)" + $(if ($paidCool -gt 0) { " $($C.Yellow)$paidCool cool$($C.Reset)" } else { '' }))
     $sBits.Add("FreePool: $($C.Green)$freeReady$($C.Reset)/$($freeArr.Count) ready")
     if ($wkCappedCnt -gt 0) {
@@ -770,6 +902,13 @@ function Render-Dashboard([datetime]$now) {
         Add-Row ''
         Add-Row ("$($C.Bold)$($C.Green)[2] $c2Arrow FREE CLOUD ENDPOINTS (FreePool)$($C.Reset)  $($C.Dim)$c2Hint$($C.Reset)") 'cat:free'
 
+        if ($gateway -and ($c2Open -or $Once)) {
+            Add-Row ("  $($C.Cyan)$($gateway.title)$($C.Reset)  $($gateway.detail)")
+            foreach ($row in @($gateway.providers)) {
+                $ms = if ($null -eq $row.avg_upstream_latency_ms) { '-' } else { [math]::Round($row.avg_upstream_latency_ms, 1) }
+                Add-Row ("    $($row.provider): $($row.success) ok, $($row.provider_429) prov-429, $($row.policy_429) pol-429, $($row.other_errors) err, $($row.input_tokens + $row.output_tokens) tok, $ms avg ms, $($row.keys_up) keys up")
+            }
+        }
         if ($c2Open) {
             foreach ($f in $freeArr) {
                 $nid = "free:$($f.id)"
@@ -861,14 +1000,22 @@ function Render-Dashboard([datetime]$now) {
         # ===================================================================
         $c3Open = [bool]$catExpanded['local']
         $c3Arrow = if ($c3Open) { $G.Exp } else { $G.Col }
-        $upLocal = @($localArr | Where-Object { $_.status -eq 'listening' }).Count
-        $c3Hint = "($upLocal listening, $($localArr.Count) hosts - Press 3 or Enter)"
+        $upLocal = @($localArr | Where-Object { $_.status -in 'listening','loaded' }).Count
+        $locked = @($localArr | Where-Object { $_.status -eq 'paused' }).Count
+        $lockHint = if ($locked) { "$locked PAUSED, " } else { '' }
+        $c3Hint = "($upLocal active, ${lockHint}$($localArr.Count) hosts - Press 3 or Enter)"
         Add-Row ''
         Add-Row ("$($C.Bold)$($C.Blue)[3] $c3Arrow LOCAL INFERENCE (Zero-Cost Hardware)$($C.Reset)  $($C.Dim)$c3Hint$($C.Reset)") 'cat:local'
 
-        if ($c3Open) {
+        if ($c3Open -or $Once) {
             foreach ($l in $localArr) {
-                $stCol = if ($l.status -eq 'listening') { $C.Green } elseif ($l.status -eq 'idle') { $C.Yellow } else { $C.Dim }
+                $stCol = switch ($l.status) {
+                    'listening' { $C.Green }
+                    'loaded'    { $C.Green }
+                    'paused'    { $C.Yellow }
+                    'offline'   { $C.Red }
+                    default     { $C.Dim }
+                }
                 $stTag = "${stCol}$('{0,-10}' -f $l.status.ToUpper())$($C.Reset)"
                 Add-Row ("  $($C.Dim)$($G.Dot)$($C.Reset) $($C.Bright)$('{0,-36}' -f $l.title)$($C.Reset) $stTag  $($C.Dim)$($l.detail)$($C.Reset)")
             }

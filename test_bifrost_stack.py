@@ -1,0 +1,187 @@
+"""Offline contract tests. No installed gateway, provider credentials or downloads."""
+from contextlib import redirect_stdout, redirect_stderr
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import bifrost_bootstrap as bf
+
+ROOT = Path(__file__).resolve().parent
+EXAMPLE = ROOT / 'configs/bifrost.example.json'
+SCRIPT = ROOT / 'Bifrost.ps1'
+
+
+class StackTests(unittest.TestCase):
+    def setUp(self):
+        self.spec = json.loads(EXAMPLE.read_bytes())
+        self.providers = self.spec['providers']
+        self.local = self.providers['local-llama-swap']
+
+    def test_origins(self):
+        bf.validate_spec(self.spec)
+        for url in ('https://api.groq.com/openai', 'http://127.0.0.1:8090', 'https://openrouter.ai/api'):
+            self.assertEqual(bf.normalize_bare_origin(url + '/'), url)
+        for url in ('', 'host', 'https://', 'http://external', 'http://127.0.0.1.evil',
+                    'https://x/api/v1/', 'https://x/v1', 'https://x/v1beta/openai',
+                    'https://user@host', 'https://x/?q=1', 'https://x:99999'):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                bf.normalize_bare_origin(url)
+
+    def test_tier_isolation(self):
+        for key, bad in [('local-only', 'groq-free'), ('free-cloud', 'local-llama-swap')]:
+            providers = self.spec['virtual_keys'][key]['allowed_providers']
+            providers.append(bad)
+            with self.assertRaises(ValueError):
+                bf.validate_spec(self.spec)
+            providers.pop()
+        self.local['network_config']['base_url'] = 'https://external'
+        with self.assertRaises(ValueError):
+            bf.validate_spec(self.spec)
+
+    def test_reject_unsafe_fields(self):
+        for obj, changes in [(self.spec['gateway'], {'disable_content_logging': False}),
+                             (self.providers['groq-free'], {'allowed_models': ['*']}),
+                             (self.local, {'api_key': 'fixture'}),
+                             (self.local, {'api_key_env': 'BIFROST_SETUP_TOKEN'}),
+                             (self.spec['virtual_keys']['free-cloud'], {'request_max_limit': 0}),
+                             (self.spec['virtual_keys']['local-only'], {'fallbacks': ['groq-free']})]:
+            with patch.dict(obj, changes), self.assertRaises(ValueError):
+                bf.validate_spec(self.spec)
+
+    def test_render(self):
+        url = 'http://127.0.0.1:9123'
+        config = bf.render_bifrost_config(self.spec, url)
+        self.assertEqual(config['client'], dict(disable_content_logging=True, enable_logging=True,
+                                                enforce_governance_header=True))
+        self.assertEqual(config['framework']['pricing'], dict(pricing_url=url + '/pricing.json',
+            model_parameters_url=url + '/params.json', mcp_library_sync_interval=0, live_models_sync_interval=0))
+        self.assertNotIn('MAIN_SWAP_KEY', json.dumps(config))
+
+    def test_protocol_and_identity(self):
+        self.assertEqual(bf.protocol(self.local, '/anthropic/v1/messages')['anthropic-version'], '2023-06-01')
+        self.assertEqual(bf.protocol(self.local, '/v1/responses'), {})
+        self.assertEqual(bf.protocol({}, '/v1/chat/completions'), {})
+        with self.assertRaises(ValueError):
+            bf.protocol(self.local, '/v1/messages')
+        with self.assertRaises(ValueError):
+            bf.protocol({}, '/v1/responses')
+        self.assertTrue(bf.verify_served_model('demo', {'model': 'served-v2'})['substituted'])
+        self.assertIsNone(bf.verify_served_model('demo', {})['substituted'])
+
+    def test_metrics(self):
+        metrics = bf.parse_prometheus_metrics(r'''# TYPE bifrost_success_requests_total counter
+bifrost_success_requests_total{provider="p",model="x\"y",selected_key_id="hidden",fallback_index="0"} 2
+bifrost_success_requests_total{provider="p",model="x\"y",fallback_index="1"} 1
+bifrost_input_tokens_total{provider="p",model="x\"y"} 21
+bifrost_output_tokens_total{provider="p",model="x\"y"} 12
+bifrost_error_requests_total{provider="p",model="x\"y",error_type="provider_rate_limited",status_code="429"} 2
+bifrost_error_requests_total{provider="p",model="x\"y",error_type="policy_rate_limited",status_code="429"} 1
+bifrost_error_requests_total{provider="p",model="x\"y",status_code="503"} 4
+bifrost_upstream_latency_seconds_sum{provider="p",model="x\"y",is_success="true"} 1.5e-1
+bifrost_upstream_latency_seconds_count{provider="p",model="x\"y",is_success="true"} 3
+bifrost_provider_key_up{provider="p",key_name="k"} 1
+bifrost_provider_key_up{provider="p",key_name="other"} 0''')
+        self.assertEqual(metrics, {'p': {'x"y': dict(success=3, input_tokens=21, output_tokens=12,
+            provider_rate_limited_429=2, policy_rate_limited_429=1, other_errors=4,
+            avg_upstream_latency_ms=50, keys_up=1)}})
+
+    def test_provision(self):
+        providers, keys, virtual = {}, {}, {}
+        calls = []
+        vk = '/api/governance/virtual-keys'
+
+        class Management(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                calls.append((self.command, self.headers.get('X-Bifrost-Setup-Token')))
+                path = self.path
+                payload = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))) or '{}')
+                if path.startswith(vk):
+                    if payload:
+                        name = payload['name']
+                        virtual[name] = dict(payload, id=name, value='generated-secret')
+                        path = vk + '/' + name
+                    reply = (dict(virtual_keys=list(virtual.values()) or None) if path == vk else
+                             dict(virtual_key=virtual[path.split('/')[-1]]))
+                elif '/keys' in path:
+                    name = path.split('/')[3]
+                    if payload:
+                        keys[name] = dict(payload, id=name)
+                    reply = dict(keys=[keys[name]] if name in keys else [])
+                elif payload:
+                    name = payload['provider']
+                    providers[name] = dict(payload, name=name)
+                    reply = providers[name]
+                elif path == '/api/providers':
+                    reply = dict(providers=list(providers.values()))
+                else:
+                    reply = providers[path.split('/')[-1]]
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(reply).encode())
+
+            do_POST = do_PUT = do_GET
+
+        env = {'BIFROST_DPAPI_' + n: 'provider-secret' for n in self.providers}
+        env['MAIN_SWAP_KEY'] = 'local-secret'
+        log = io.StringIO()
+        with HTTPServer(('127.0.0.1', 0), Management) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(.01,))
+            thread.start()
+            try:
+                for verb in ('POST', 'PUT'):
+                    calls.clear()
+                    with redirect_stdout(log), redirect_stderr(log):
+                        result = bf.provision(f'http://127.0.0.1:{server.server_port}', 'setup-secret', self.spec, env)
+                    self.assertEqual([v for v, _ in calls if v != 'GET'], [verb] * (2 * len(self.providers) + len(self.spec['virtual_keys'])))
+                    self.assertTrue(all(t == 'setup-secret' for _, t in calls))
+                    self.assertNotIn('secret', str(result) + log.getvalue())
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(set(keys), set(self.providers))
+        for name, cfg in self.spec['virtual_keys'].items():
+            rows = virtual[name]['provider_configs']
+            self.assertEqual([c['provider'] for c in rows], cfg['allowed_providers'])
+            for row in rows:
+                self.assertEqual(row['allowed_models'], self.providers[row['provider']]['allowed_models'])
+        self.assertEqual(virtual['free-cloud']['rate_limit'], dict(request_max_limit=10, request_reset_duration='1h'))
+
+    def test_ascii(self):
+        SCRIPT.read_bytes().decode('ascii')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows DPAPI')
+    def test_powershell(self):
+        shells = [p for p in (shutil.which('powershell'), shutil.which('pwsh')) if p]
+        self.assertTrue(shells)
+        for shell in shells:
+            cmd = [shell, '-NoProfile', '-ExecutionPolicy', 'Bypass']
+            subprocess.run(cmd + ['-Command', '$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('
+                            f"'{SCRIPT}',[ref]$t,[ref]$e);exit $e.Count"], check=True)
+            with tempfile.TemporaryDirectory() as tmp:
+                def invoke(action, *extra):
+                    return json.loads(subprocess.check_output(cmd + ['-File', str(SCRIPT), action, '-Json',
+                        '-DataDir', tmp, '-Spec', str(EXAMPLE), '-Python', sys.executable, *extra]))
+                self.assertFalse(invoke('status')['running'])
+                self.assertTrue(invoke('validate')['ok'])
+                self.assertEqual(invoke('init-tokens'), {'action': 'init-tokens', 'ok': True})
+                path = Path(tmp) / 'bifrost/setup-token.dpapi'
+                sealed = path.read_bytes()
+                self.assertTrue(sealed)
+                invoke('init-tokens')
+                self.assertEqual(sealed, path.read_bytes())
+
+
+if __name__ == '__main__':
+    unittest.main()
