@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 FLAGS = ('enable_logging', 'disable_content_logging', 'enforce_governance_header')
 METADATA = {'pricing.json': 'https://getbifrost.ai/datasheet',
@@ -242,7 +242,8 @@ def parse_prometheus_metrics(text: str) -> dict:
 def cache_metadata(directory):
     directory.mkdir(parents=True, exist_ok=True)
     for name, url in METADATA.items():
-        with urlopen(url, timeout=60) as response:
+        req = Request(url, headers={'User-Agent': 'provider-router/1.0', 'Accept': 'application/json'})
+        with urlopen(req, timeout=60) as response:
             data = response.read()
         require(isinstance(json.loads(data), (dict, list)), 'Invalid metadata')
         tmp = directory / (name + '.part')

@@ -154,6 +154,9 @@ try {
                         $file = Join-Path $DataDir ('FreePool\' + $source.freepool_dpapi + '.dpapi')
                         Use-Secret ('BIFROST_DPAPI_' + $item.Name) $file
                     }
+                } elseif ($item.Value.PSObject.Properties['api_key_env'] -and $item.Value.api_key_env -eq 'MAIN_SWAP_KEY' -and !$env:MAIN_SWAP_KEY) {
+                    $swapKey = Join-Path $DataDir 'llama-swap\api-key.dpapi'
+                    if (Test-Path -LiteralPath $swapKey) { Use-Secret 'MAIN_SWAP_KEY' $swapKey }
                 }
             }
             $tokens = Invoke-Bootstrap @('provision','--spec',$Spec,'--base-url',$base,'--emit-keys-json')
