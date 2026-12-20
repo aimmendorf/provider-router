@@ -1,12 +1,12 @@
 # Windows PowerShell 5.1 / PowerShell 7. Use a dedicated DataDir.
 # Copy configs/bifrost.example.json to bifrost/spec.json and review free models first.
 param(
-    [ValidateSet('status','install','cache-metadata','init-tokens','start','stop','provision','metrics','validate')]
+    [ValidateSet('status','install','cache-metadata','init-tokens','start','stop','provision','metrics','validate','save-admin','copy-setup-token')]
     [string]$Action = 'status',
     [string]$DataDir = $env:PROVIDER_ROUTER_DATA_DIR,
     [string]$Spec, [string]$Listen, [string]$ExePath,
     [switch]$AllowNonLoopback, [switch]$OfflineMetadata, [switch]$Json,
-    [string]$Python = ''
+    [string]$Python = '', [string]$AdminUser = 'admin', [string]$AdminPass = ''
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -37,6 +37,8 @@ $app = Join-Path $root 'app'
 $cache = Join-Path $root 'cache'
 $state = Join-Path $root 'process.json'
 $setup = Join-Path $root 'setup-token.dpapi'
+$userFile = Join-Path $root 'admin-user.txt'
+$passFile = Join-Path $root 'admin-pass.dpapi'
 $cli = Join-Path $PSScriptRoot 'bifrost_bootstrap.py'
 if (!$Spec) { $Spec = Join-Path $root 'spec.json' }
 if (!$ExePath) { $ExePath = Join-Path $DataDir 'bin\bifrost-http.exe' }
@@ -69,6 +71,14 @@ function Use-Secret([string]$Name, [string]$Path) {
         $plain = ([pscredential]::new('api',$secure)).GetNetworkCredential().Password
         [Environment]::SetEnvironmentVariable($Name, $plain)
     } finally { $secure.Dispose(); $plain = $null }
+}
+function Use-GatewayAuth {
+    if ($env:BIFROST_ADMIN_USERNAME -and $env:BIFROST_ADMIN_PASSWORD) { return }
+    if (!$env:BIFROST_ADMIN_PASSWORD -and (Test-Path -LiteralPath $userFile) -and (Test-Path -LiteralPath $passFile)) {
+        $restore['BIFROST_ADMIN_USERNAME'] = $env:BIFROST_ADMIN_USERNAME
+        $env:BIFROST_ADMIN_USERNAME = [IO.File]::ReadAllText($userFile).Trim()
+        Use-Secret 'BIFROST_ADMIN_PASSWORD' $passFile
+    } elseif (!$env:BIFROST_SETUP_TOKEN) { Use-Secret 'BIFROST_SETUP_TOKEN' $setup }
 }
 function Get-OwnedProcess {
     if (!(Test-Path -LiteralPath $state)) { return }
@@ -111,6 +121,24 @@ try {
         'install' { Install-Gateway }
         'cache-metadata' { $result = Invoke-Bootstrap @('cache-metadata','--cache-dir',$cache) }
         'validate' { $result = Invoke-Bootstrap @('validate-spec','--spec',$Spec) }
+        'copy-setup-token' {
+            $secure = ConvertTo-SecureString ([IO.File]::ReadAllText($setup))
+            try {
+                Set-Clipboard -Value (([pscredential]::new('api',$secure)).GetNetworkCredential().Password)
+                $result = @{ok=$true; copied=$true}
+            } finally { $secure.Dispose() }
+        }
+        'save-admin' {
+            if (!$AdminUser.Trim()) { throw 'Missing username' }
+            $secure = if ($AdminPass) { ConvertTo-SecureString $AdminPass -AsPlainText -Force }
+                      else { Read-Host -AsSecureString 'Bifrost admin password' }
+            try {
+                if (!$secure.Length) { throw 'Missing password' }
+                [void][IO.Directory]::CreateDirectory($root)
+                [IO.File]::WriteAllText($passFile, ($secure | ConvertFrom-SecureString))
+                [IO.File]::WriteAllText($userFile, $AdminUser.Trim())
+            } finally { $secure.Dispose(); $AdminPass = $null }
+        }
         'init-tokens' {
             [void][IO.Directory]::CreateDirectory($root)
             if (!(Test-Path -LiteralPath $setup)) {
@@ -140,12 +168,12 @@ try {
             }
         }
         'metrics' {
-            Use-Secret 'BIFROST_SETUP_TOKEN' $setup
+            Use-GatewayAuth
             $result = Invoke-Bootstrap @('scrape-metrics','--base-url',$base)
         }
         'provision' {
             [void](Invoke-Bootstrap @('validate-spec','--spec',$Spec))
-            Use-Secret 'BIFROST_SETUP_TOKEN' $setup
+            Use-GatewayAuth
             $config = Get-Content -LiteralPath $Spec -Raw | ConvertFrom-Json
             foreach ($item in $config.providers.PSObject.Properties) {
                 if ($item.Value.PSObject.Properties['api_key_source']) {

@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -166,12 +167,209 @@ foreach ($file in Get-ChildItem *.ps1) {
 }
 """], cwd=root, check=True, timeout=20)
 
+    private = ("PRIVATE_GOAL", "PRIVATE_SUMMARY", "PRIVATE_ERROR", "PRIVATE_HANDLE", "PRIVATE_RESULT")
+
+    def ledger(self, root):
+        path = root / "team fixture.db"
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                CREATE TABLE runs(run_id, teammate, status, provider, model, requested_route,
+                    created_at, completed_at, tokens_input, tokens_output, tokens_cache_read,
+                    tokens_cache_write, tokens_reasoning, tokens_total, usage_source, usage_issue,
+                    goal, summary, error, handle_json);
+                CREATE TABLE run_results(text);
+            """)
+            db.execute("INSERT INTO run_results VALUES (?)", (self.private[-1],))
+            for i, (provider, model, status, issue) in enumerate([
+                    ("agy-acp", "gemini-carbon", "succeeded", None),
+                    ("agy-acp", "claude-sonnet", "failed", None),
+                    ("agy-acp", "gemini-carbon", "failed", "partial"),
+                    ("openai-codex", "gpt-astra", "succeeded", None),
+                    ("bifrost-free", "fixture-cloud", "succeeded", None),
+                    ("bifrost-local", "fixture-local", "running", None),
+                    ("agy-acp", "gemini-carbon", "running", None)]):
+                db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,10,5,3,2,1,20,'final',?,?,?,?,?)",
+                           (i, f"worker-{i}", status, provider, model, None, 100 + i,
+                            None if status == "running" else 110 + i, issue, *self.private[:-1]))
+            db.commit()
+        return path
+
+    def test_teammates_db_ingestion_privacy_and_agy_token_totals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.ledger(Path(tmp))
+            summary = ut.read_teammates_summary(path, now=datetime.fromtimestamp(120, timezone.utc))
+            self.assertEqual(summary["totals"], dict(total=7, running=2, succeeded=3, failed=2, other=0,
+                tokens_in=70, tokens_out=35, tokens_cache_read=21, tokens_cache_write=14,
+                tokens_reasoning=7, tokens_total=140))
+            self.assertEqual([r["elapsed_s"] for r in summary["active_runs"]], [14, 15])
+            self.assertEqual(summary["recent"][2]["duration_s"], 10)
+            self.assertEqual(summary["by_model"][0]["success_rate"], 50)
+            self.assertEqual(summary["by_model"][0]["avg_duration_s"], 10)
+            self.assertEqual({m["tier"] for m in summary["by_model"]}, {"local", "free", "paid"})
+            self.assertEqual(len(summary["by_teammate"]), 7)
+            totals = ut.read_teammates_token_totals(path)
+            expected = dict(input_tokens=10, output_tokens=5, cache_read_tokens=3,
+                            cache_write_tokens=2, reasoning_tokens=1, total_tokens=20)
+            self.assertEqual(totals, {("agy:Gemini Models", "gemini-4-carbon"): expected,
+                                     ("agy:Claude and GPT models", "claude-sonnet-5-5"): expected})
+            for sentinel in self.private:
+                self.assertNotIn(sentinel, json.dumps(summary))
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("BEGIN EXCLUSIVE")
+                self.assertFalse(ut.read_teammates_summary(path)["available"])
+                db.rollback()
+                db.execute("DROP TABLE runs")
+                self.assertFalse(ut.read_teammates_summary(path)["available"])
+            path.unlink()
+            self.assertFalse(ut.read_teammates_summary(path)["available"])
+            self.assertFalse(path.exists())
+
+    def fixture(self, root):
+        (root / "bifrost").mkdir()
+        (root / "llama-swap").mkdir()
+        spec = Path(__file__).parent / "configs/bifrost.example.json"
+        (root / "bifrost/spec.json").write_bytes(spec.read_bytes())
+        (root / "llama-swap/config.yaml").write_text(
+            "keys:\n  ignored:\nmodels: # registry\n  qwen9:\n    cmd: hidden\n# comment\n"
+            "  coder14: # second\n  ${env.SECRET}:\ngroups:\n  ignored:\n")
+        return dict(data_dir=root, db_path=root / "watch.db", history_db=root / "history.db",
+                    local_hosts_config=root / "local-hosts.json", codex_dir=root / "codex", hermes_dbs=[],
+                    freepool_dir=root / "FreePool", teammates_db=self.ledger(root), bifrost_live=self.metrics,
+                    llama_swap_live={"online": True}, providers_filter=["agy"])
+
+    def test_bifrost_spec_and_llama_swap_yaml_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kwargs = self.fixture(root)
+            example = Path(__file__).parent / "configs/llama-swap.example.yaml"
+            self.assertEqual(ut.read_llama_swap_models(example), ["qwen9", "coder"])
+            routes = ut.read_bifrost_spec_summary(root / "bifrost/spec.json")
+            assert routes is not None
+            self.assertEqual(routes["freepool_ids"], ["groq", "nvidia", "openrouter"])
+            self.assertEqual(routes["virtual_keys"]["free-cloud"], dict(request_max_limit=10, request_reset_duration="1h"))
+            snap = ut.collect_snapshot(**kwargs, no_network=True)
+            self.assertEqual(snap["gateway"]["configured_routes"], routes)
+            self.assertEqual(sorted(e["id"] for e in snap["free"] if e["bifrost_wired"]), routes["freepool_ids"])
+            self.assertEqual(snap["local"][-1]["configured_models"], ["qwen9", "coder14"])
+            self.assertEqual(snap["local"][-1]["detail"], "idle (0/2 loaded)")
+            self.assertFalse((root / "latest-snapshot.json").exists())
+            loaded = ut.read_llama_swap_status(self.origin, {"online": True, "running": [{"model": "qwen9", "ttl": 30}]},
+                                               configured_models=["qwen9", "coder14"])
+            self.assertEqual(loaded["detail"], "LOADED: qwen9 (1/2, TTL 30s)")
+
+    def test_wave3_role_and_model_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kwargs = self.fixture(root)
+            snap = ut.collect_snapshot(**kwargs, no_network=True)
+            self.assertEqual(snap["schema_version"], 1)
+            team = ut.read_teammates_db(kwargs['teammates_db'])
+            self.assertEqual(team['by_role'], snap['teammates']['by_role'])
+            self.assertEqual(team['totals']['usage_issues'], 1)
+            self.assertEqual(team['totals']['runs'], 7)
+            self.assertEqual(team['by_role'][0]['avg_duration_s'], 10)
+            self.assertEqual(team['by_role'][0]['tokens_input'], 10)
+            self.assertEqual(team['recent_runs'][0]['teammate'], 'worker-6')
+            ledger = {m['model']: m for m in snap['model_performance']}
+            self.assertEqual(ledger['gemini-carbon']['work']['accepted'], 1)
+            self.assertEqual(ledger['gemini-carbon']['work']['blocked'], 1)
+            self.assertEqual(ledger['fixture-cloud']['tier'], 'free')
+            self.assertEqual(ledger['fixture-local']['tier'], 'local')
+            self.assertEqual(ledger['gpt-astra']['tier'], 'paid')
+            for value in self.private:
+                self.assertNotIn(value, json.dumps(team))
+
+    def test_swap_live_registry(self):
+        event = b'data: {"type":"pauseChanged","data":{"paused":false}}'
+        for response, expected in [(b'{"data":[{"id":"one"},{"id":"two"}]}', ['one','two']), (b'bad', [])]:
+            with patch.object(ut, '_local_get', side_effect=[io.BytesIO(b'{"running":[]}'),
+                    io.BytesIO(event), io.BytesIO(response)]) as get:
+                live = ut._swap_snapshot('http://localhost', 'fixture')
+                self.assertEqual(get.call_args.args[0], 'http://localhost/v1/models')
+                self.assertEqual(ut.read_llama_swap_status(self.origin, live)['registered_models'], expected)
+
+    def test_latest_snapshot_bridge_contract_and_no_network_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kwargs = self.fixture(root)
+            target = root / "latest-snapshot.json"
+            with (patch.object(ut, "poll_agy", return_value={"error": "PRIVATE_ERROR"}),
+                  patch.object(ut, "refresh_openrouter_free_catalog"), patch.object(ut, "read_local_endpoints", return_value=[]),
+                  patch.object(ut, "record_live_observations") as record, patch.object(os, "replace", wraps=os.replace) as replace):
+                ut.collect_snapshot(**kwargs)
+                self.assertIn(("agy:Gemini Models", "gemini-4-carbon"), record.call_args.args[2])
+                source, dest = replace.call_args.args
+                self.assertEqual((source.parent, dest), (root, target))
+                self.assertTrue(source.name.startswith(target.stem + ".") and source.suffix == ".tmp")
+                self.assertFalse(source.exists())
+            raw = target.read_bytes()
+            bridge = json.loads(raw)
+            self.assertEqual(set(bridge), {"schema_version", "observed_utc", "paid", "gateway", "local", "teammates"})
+            self.assertEqual(bridge["schema_version"], 1)
+            self.assertEqual(bridge["teammates"], dict(available=True, running=2, total=7, succeeded=3, failed=2))
+            self.assertLess(len(raw), 10000)
+            for value in (*self.private, "hidden", "worker-", str(root)):
+                self.assertNotIn(value, str(bridge))
+            ut.collect_snapshot(**kwargs, no_network=True)
+            self.assertEqual(target.read_bytes(), raw)
+            ut.collect_snapshot(**kwargs, no_network=True, write_latest_snapshot=True)
+            self.assertEqual(json.loads(target.read_bytes())["local"]["llama_swap"]["status"], "idle")
+            with patch.object(os, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+                ut.write_latest_snapshot(target, dict(observed_utc="not published"))
+            self.assertEqual(json.loads(target.read_bytes())["local"]["llama_swap"]["status"], "idle")
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell controls")
+    def test_dashboard_controls_without_launching_services(self):
+        script = r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$source = Get-Content usage_dashboard.ps1 -Raw
+foreach ($name in 'Get-Prop','Invoke-Control') {
+    $start = $source.IndexOf("function $name(")
+    $end = $source.IndexOf('function ', $start + 1)
+    . ([scriptblock]::Create($source.Substring($start, $end - $start)))
+}
+$script:DataDir = $env:FIXTURE_DIR
+$ScriptDir = $script:DataDir
+$NoNetwork = $false
+$swap = [pscustomobject]@{id='local-llama-swap'; status='idle'; url='http://127.0.0.1:9010'}
+$pollState = @{inFlight=$false; data=[pscustomobject]@{local=@($swap); gateway=$null}}
+function Start-Poll { 'refresh' }
+function Test-Path { $false }
+function Start-Process($FilePath, $ArgumentList, $WindowStyle, [switch]$PassThru) {
+    if (-not $PassThru) { return $FilePath }
+    if (-not $ArgumentList.Contains($script:DataDir)) { throw 'missing data dir' }
+    $child = [pscustomobject]@{ ExitCode=0 }
+    $child | Add-Member ScriptMethod WaitForExit { param($ms) $ms -gt 0 -and $ms -le 5000 }
+    $child | Add-Member ScriptMethod Dispose {}
+    $script:actions += [regex]::Match($ArgumentList, '-Action (\w+)').Groups[1].Value
+    return $child
+}
+$script:actions = @()
+Invoke-Control G
+$swap.status = 'paused'
+Invoke-Control G
+$NoNetwork = $true
+Invoke-Control G
+$script:actions -join ','
+Invoke-Control B
+Invoke-Control L
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                cwd=Path(__file__).parent, env=dict(os.environ, FIXTURE_DIR=tmp), timeout=15)
+            self.assertEqual(result.splitlines(), [b"refresh", b"refresh", b"pause,unload,resume",
+                                                  b"http://127.0.0.1:8080/", b"http://127.0.0.1:9010/ui/"])
+
     def test_offline_cli_and_dashboard(self):
         root = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:
             cfg = {"llama_swap": self.origin, "bifrost": {"url": "http://[::1]:8080"}, "ollama_url": None}
             (Path(tmp) / "local-hosts.json").write_text(json.dumps(cfg), encoding="utf8")
-            env = os.environ.copy()
+            fixture = self.fixture(Path(tmp))
+            env = dict(os.environ, LOCALAPPDATA=tmp, PROVIDER_ROUTER_TEAMMATES_DB=str(fixture["teammates_db"]))
+            target = Path(tmp) / "latest-snapshot.json"
+            target.write_bytes(b"preserve")
             for name in ("PROVIDER_ROUTER_LLAMA_SWAP_LIVE_JSON", "PROVIDER_ROUTER_BIFROST_LIVE_JSON"):
                 env.pop(name, None)
             cli = [sys.executable, "-B", str(root / "usage_telemetry.py"), "--no-network", "--data-dir", tmp]
@@ -184,14 +382,40 @@ foreach ($file in Get-ChildItem *.ps1) {
                 "--bifrost-live-json", gateway], env=env, timeout=40))
             self.assertEqual(snap["gateway"]["totals"]["success"], 3)
             self.assertEqual(snap["local"][-1]["status"], "paused")
+            self.assertEqual(target.read_bytes(), b"preserve")
+            for sentinel in self.private:
+                self.assertNotIn(sentinel, json.dumps(snap))
+            subprocess.check_output(cli + ["--no-write-latest"], env=env, timeout=40)
+            self.assertEqual(target.read_bytes(), b"preserve")
+            subprocess.check_output(cli + ["--write-latest"], env=env, timeout=40)
+            self.assertFalse(target.with_suffix('.json.tmp').exists())
+            self.assertEqual(json.loads(target.read_bytes())["schema_version"], 1)
+            subprocess.check_output(cli + ["--write-latest-snapshot"], env=env, timeout=40)
+            self.assertEqual(json.loads(target.read_bytes())["schema_version"], 1)
             if os.name != "nt":
                 return
             env.update(PROVIDER_ROUTER_LLAMA_SWAP_LIVE_JSON=swap, PROVIDER_ROUTER_BIFROST_LIVE_JSON=gateway)
-            output = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
-                "Bypass", "-File", str(root / "usage_dashboard.ps1"), "-DataDir", tmp, "-Once", "-NoColor",
-                "-Ascii", "-NoNetwork"], env=env, timeout=45)
-            for label in (b"PAUSED", b"Bifrost Gateway", b"Gateway: online", b"1 prov-429", b"2 pol-429"):
+            command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                       str(root / "usage_dashboard.ps1"), "-DataDir", tmp, "-Once", "-NoColor", "-Ascii", "-NoNetwork"]
+            output = subprocess.check_output(command, env=env, timeout=45)
+            for line in output.splitlines()[:4]:
+                self.assertNotIn(b"~", line)
+                self.assertEqual(len(line), 114)
+            for section in range(1, 6):
+                self.assertIn(f"[{section}]".encode(), output)
+            self.assertIn(b"Metric: Weighted eq [M]", output)
+            self.assertIn(b"Model Performance & Quiz Ledger", output)
+            for sentinel in self.private:
+                self.assertNotIn(sentinel.encode(), output)
+            for label in (b"PAUSED", b"Bifrost Gateway", b"Gateway: online", b"Bifrost: ONLINE", b"1 prov-429", b"2 pol-429",
+                          b"[2] ROUTER GATEWAY & LOCAL GPU", b"[4] TEAMMATES & MODEL LEDGER", b"Hermes Teammates (default)", b"fixture-local",
+                          b"worker-5", b"3 1/1", b"Teammates: 2 running / 7 runs", b"free-cloud", b"10/1h"):
                 self.assertIn(label, output)
+            expanded = subprocess.check_output(command + ["-ExpandAll"], env=env, timeout=45)
+            for label in (b"[GW]", b"2 models: qwen9, coder14", b"worker-2", b"partial", b"Work A/P/R/B", b"[5] TOKEN-TO-QUOTA CALIBRATION MATRIX"):
+                self.assertIn(label, expanded)
+            for sentinel in self.private:
+                self.assertNotIn(sentinel.encode(), expanded)
 
 
 class TestDataPaths(unittest.TestCase):
@@ -229,6 +453,7 @@ class TestDataPaths(unittest.TestCase):
                 "local_servers": [{"id": "fixture"}],
             }), encoding="utf-8")
             argv = ["usage_telemetry.py", "--data-dir", str(root), "--no-network"]
+            argv.extend(["--teammates-db", str(root / "missing.db")])
             with (
                 patch("sys.argv", argv), patch("sys.stdout", new_callable=io.StringIO) as stdout,
                 patch.object(ut, "DEFAULT_LOCALAPPDATA", Path(tmp)),
@@ -860,7 +1085,7 @@ class TestFreePoolAndModelPerformance(unittest.TestCase):
             self.assertEqual(rot["catalog_age_h"], 3.0)
             self.assertEqual(
                 or_e["next_action"],
-                "Test 2 untested OpenRouter :free model(s) via .\\FreePool.ps1 qualify openrouter",
+                "Review 2 untested OpenRouter :free model(s) before routing",
             )
 
             nim_e = next(e for e in entries if e["id"] == "nvidia")

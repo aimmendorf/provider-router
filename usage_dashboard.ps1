@@ -19,7 +19,7 @@ $ErrorActionPreference = 'Stop'
 try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 } catch {}
-try { $Host.UI.RawUI.WindowTitle = 'Provider Router Usage & Token Meter' } catch {}
+try { $Host.UI.RawUI.WindowTitle = 'Provider Router Control Plane' } catch {}
 
 $ESC = [char]27
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -189,6 +189,9 @@ if ($NoNetwork) { $argList.Add('--no-network') }
 $argList.Add('--data-dir')
 # Double terminal backslashes before the closing Windows argument quote.
 $argList.Add('"' + ($DataDir -replace '(\\+)$', '$1$1') + '"')
+if ($env:PROVIDER_ROUTER_TEAMMATES_DB) {
+    $argList.Add('--teammates-db'); $argList.Add('"' + $env:PROVIDER_ROUTER_TEAMMATES_DB + '"')
+}
 $argList.Add('--window-minutes'); $argList.Add([string]$WindowMinutes)
 $argList.Add('--min-points'); $argList.Add([string]$MinPoints)
 $argList.Add('--min-minutes'); $argList.Add([string]$MinMinutes)
@@ -215,20 +218,20 @@ if ($orLiveJson) {
     $psi.EnvironmentVariables['PROVIDER_ROUTER_OPENROUTER_LIVE_JSON'] = $orLiveJson
 }
 
-function Read-Swap($origin, $path, $key) {
+function Read-Swap($origin, $path, $key, $clock) {
     $request = [Net.HttpWebRequest]::Create($origin + $path)
     $request.Proxy = $null
     $request.AllowAutoRedirect = $false
-    $request.Timeout = 800
-    $request.ReadWriteTimeout = 800
+    $remaining = [math]::Max(1, 800 - [int]$clock.ElapsedMilliseconds)
+    $request.Timeout = $remaining
+    $request.ReadWriteTimeout = $remaining
     $request.Headers['Authorization'] = 'Bearer ' + $key
-    $clock = [Diagnostics.Stopwatch]::StartNew()
     $response = $request.GetResponse()
     try {
         if ([int]$response.StatusCode -ne 200) { throw 'Unexpected status' }
         $reader = [IO.StreamReader]::new($response.GetResponseStream())
         try {
-            if ($path -eq '/running') { return ConvertFrom-Json $reader.ReadToEnd() }
+            if ($path -ne '/api/events') { return ConvertFrom-Json $reader.ReadToEnd() }
             while ($clock.ElapsedMilliseconds -lt 800) {
                 $lineTask = $reader.ReadLineAsync()
                 if (!$lineTask.Wait([Math]::Max(1, 800 - [int]$clock.ElapsedMilliseconds))) { break }
@@ -246,7 +249,7 @@ function Read-Swap($origin, $path, $key) {
     } finally { $response.Dispose() }
 }
 
-function Read-Gateway($origin, $token) {
+function Read-Gateway($origin, $token, $adminName) {
     $bootstrapPy = Join-Path (Split-Path -Parent $TelemetryPy) 'bifrost_bootstrap.py'
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $PythonExe
@@ -256,22 +259,32 @@ function Read-Gateway($origin, $token) {
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.EnvironmentVariables.Remove('MAIN_SWAP_KEY')
-    $info.EnvironmentVariables['BIFROST_SETUP_TOKEN'] = $token
+    foreach ($name in 'BIFROST_ADMIN_USERNAME','BIFROST_ADMIN_PASSWORD','BIFROST_SETUP_TOKEN') {
+        $info.EnvironmentVariables.Remove($name)
+    }
+    if ($adminName) {
+        $info.EnvironmentVariables['BIFROST_ADMIN_USERNAME'] = $adminName
+        $info.EnvironmentVariables['BIFROST_ADMIN_PASSWORD'] = $token
+    } else { $info.EnvironmentVariables['BIFROST_SETUP_TOKEN'] = $token }
     $child = [Diagnostics.Process]::Start($info)
     try {
         $outputTask = $child.StandardOutput.ReadToEndAsync()
-        $null = $child.StandardError.ReadToEndAsync()
+        $errors = $child.StandardError.ReadToEndAsync()
         if (!$child.WaitForExit(3500)) {
             $child.Kill(); $child.WaitForExit()
             throw 'Metrics timeout'
         }
-        if ($child.ExitCode) { throw 'Metrics unavailable' }
+        if ($child.ExitCode) {
+            if ($errors.GetAwaiter().GetResult() -match 'HTTP (401|403)') { throw 'auth_required' }
+            throw 'Metrics unavailable'
+        }
         return $outputTask.GetAwaiter().GetResult().Trim()
     } finally { $child.Dispose() }
 }
 
 function Set-LocalSnapshot($entry, $isSwap) {
     if (!$entry) { return }
+    $adminName = ''
     if ($isSwap) {
         $variable = 'PROVIDER_ROUTER_LLAMA_SWAP_LIVE_JSON'
         $secretPath = 'llama-swap\api-key.dpapi'
@@ -280,6 +293,16 @@ function Set-LocalSnapshot($entry, $isSwap) {
         $variable = 'PROVIDER_ROUTER_BIFROST_LIVE_JSON'
         $secretPath = 'bifrost\setup-token.dpapi'
         $key = $env:BIFROST_SETUP_TOKEN
+        $userPath = Join-Path $DataDir 'bifrost\admin-user.txt'
+        if ($env:BIFROST_ADMIN_USERNAME -and $env:BIFROST_ADMIN_PASSWORD) {
+            $adminName = $env:BIFROST_ADMIN_USERNAME
+            $key = $env:BIFROST_ADMIN_PASSWORD
+        } elseif ((Test-Path -LiteralPath $userPath) -and (Test-Path -LiteralPath (Join-Path $DataDir 'bifrost\admin-pass.dpapi'))) {
+            $adminName = [IO.File]::ReadAllText($userPath).Trim()
+            if (!$adminName) { return }
+            $secretPath = 'bifrost\admin-pass.dpapi'
+            $key = $null
+        }
     }
     if ($psi.EnvironmentVariables[$variable]) { return }
     $origin = [string]$entry.url
@@ -298,8 +321,16 @@ function Set-LocalSnapshot($entry, $isSwap) {
         if (!$key) { return }
         $live = @{online=$true; url=$origin; title=$entry.title}
         if ($isSwap) {
-            $state = Read-Swap $origin '/running' $key
-            $pause = Read-Swap $origin '/api/events' $key
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $state = Read-Swap $origin '/running' $key $clock
+            $pause = Read-Swap $origin '/api/events' $key $clock
+            $live.registered_models = @()
+            if (!$pause.paused -and $clock.ElapsedMilliseconds -lt 800) {
+                try {
+                    $registry = Read-Swap $origin '/v1/models' $key $clock
+                    $live.registered_models = @(foreach ($m in $registry.data) { if ($m.id) { $m.id } })
+                } catch { $live.registered_models = @() }
+            }
             $live.running = @(foreach ($model in $state.running) {
                 if ($model -is [string]) { $model }
                 else { $model | Select-Object model,id,name,ttl,ttl_seconds }
@@ -311,12 +342,13 @@ function Set-LocalSnapshot($entry, $isSwap) {
             $json = ConvertTo-Json $live -Compress -Depth 6
         } else {
             # Preserve empty model labels, which ConvertFrom-Json rejects on PS 5.1.
-            $metrics = Read-Gateway $origin $key
+            $metrics = Read-Gateway $origin $key $adminName
             $json = (ConvertTo-Json $live -Compress).TrimEnd('}') + ',"metrics":' + $metrics + '}'
         }
         $psi.EnvironmentVariables[$variable] = $json
     } catch {
-        $psi.EnvironmentVariables[$variable] = (@{online=$false; url=$origin; title=$entry.title; error='offline'} | ConvertTo-Json -Compress)
+        $reason = if ($_.Exception.Message -eq 'auth_required') { 'auth_required' } else { 'offline' }
+        $psi.EnvironmentVariables[$variable] = (@{online=$false; url=$origin; title=$entry.title; error=$reason} | ConvertTo-Json -Compress)
     } finally {
         if ($cred) { $cred.Password.Dispose() }
         $key = $null
@@ -325,6 +357,8 @@ function Set-LocalSnapshot($entry, $isSwap) {
 
 $psi.EnvironmentVariables.Remove('MAIN_SWAP_KEY')
 $psi.EnvironmentVariables.Remove('BIFROST_SETUP_TOKEN')
+$psi.EnvironmentVariables.Remove('BIFROST_ADMIN_USERNAME')
+$psi.EnvironmentVariables.Remove('BIFROST_ADMIN_PASSWORD')
 $hostsFile = Join-Path $DataDir 'local-hosts.json'
 if (!$NoNetwork -and (Test-Path -LiteralPath $hostsFile)) {
     try { $config = ConvertFrom-Json ([IO.File]::ReadAllText($hostsFile)) }
@@ -500,9 +534,9 @@ function Get-MetricLabel([string]$mode) {
 $catExpanded = @{
     paid   = $true
     free   = [bool]$ExpandAll
-    local  = [bool]$ExpandAll
+    stack  = $true
     matrix = $true
-    perf   = [bool]$ExpandAll
+    team   = [bool]$ExpandAll
 }
 $nodeExpanded = @{}   # nodeId -> $true/$false
 $metricMode = 'eq'    # 'eq' (Weighted apples-to-apples default) -> 'tot' -> 'io' -> 'out'
@@ -532,6 +566,66 @@ $pollState = @{
 $pool = [runspacefactory]::CreateRunspacePool(1, 2)
 $pool.Open()
 $providersCsv = if ($Providers.Count -gt 0) { ($Providers -join ',') } else { '' }
+
+$script:notice = ''
+$script:noticeUntil = [datetime]::MinValue
+$script:pollAgain = $false
+
+function Expand-Drawers($data) {
+    foreach ($id in 'gw:bifrost','local:llama-swap','perf:evals') { $nodeExpanded[$id] = $true }
+    $nodeExpanded['team:recent'] = $true
+    foreach ($m in $data.teammates.by_model) { $nodeExpanded["team:$($m.route):$($m.model)"] = $true }
+    foreach ($p in @($data.paid)) { $nodeExpanded["paid:$($p.pool)"] = $true }
+    foreach ($f in @($data.free)) { $nodeExpanded["free:$($f.id)"] = $true }
+    foreach ($x in @($data.calibration_matrix)) { $nodeExpanded["mat:$($x.pool):$($x.model)"] = $true }
+    foreach ($m in @($data.model_performance)) { $nodeExpanded["perf:$($m.provider):$($m.model)"] = $true }
+}
+
+function Invoke-Control([string]$key) {
+    $data = $pollState.data
+    $swap = (Get-Prop $data 'local') | Where-Object id -eq 'local-llama-swap' | Select-Object -First 1
+    try {
+        if ($key -eq 'G') {
+            if ($NoNetwork -or -not $swap -or $swap.status -notin 'paused','idle','loaded') {
+                $script:notice = '[G] Gaming lock unavailable (check live status)'
+                return
+            }
+            $resume = $swap.status -eq 'paused'
+            $actions = if ($resume) { 'resume' } else { 'pause','unload' }
+            $file = Join-Path $ScriptDir 'LlamaSwap.ps1'
+            $dir = $script:DataDir -replace '(\\+)$', '$1$1'
+            try {
+                foreach ($action in $actions) {
+                    $cmd = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$file`" -Action $action -DataDir `"$dir`""
+                    $child = Start-Process powershell.exe -ArgumentList $cmd -WindowStyle Hidden -PassThru
+                    try {
+                        if (-not $child.WaitForExit(5000)) { $child.Kill(); throw 'Timeout' }
+                        if ($child.ExitCode -ne 0) { throw 'Control failed' }
+                    } finally { $child.Dispose() }
+                }
+                $script:notice = if ($resume) { '[G] Gaming lock RELEASED' } else { '[G] Gaming lock ENABLED (503 + unloaded)' }
+            } finally {
+                if ($pollState.inFlight) { $script:pollAgain = $true } else { Start-Poll }
+            }
+        } else {
+            if ($key -eq 'B') {
+                $label = 'Bifrost'; $url = Get-Prop (Get-Prop $data 'gateway') 'url'
+                if (-not $url) { $url = 'http://127.0.0.1:8080' }
+                $url += '/'
+            } else {
+                $label = 'llama-swap'; $url = Get-Prop $swap 'url'
+                if (-not $url) { $url = 'http://127.0.0.1:8090' }
+                $url += '/ui/'
+            }
+            if ($url -notmatch '\Ahttp://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?/(ui/)?\z') { throw 'Loopback required' }
+            $brave = 'C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe'
+            if (Test-Path -LiteralPath $brave) { Start-Process $brave -ArgumentList $url; $label += ' UI in Brave' }
+            else { Start-Process $url; $label += ' UI' }
+            $script:notice = "[$key] Opened $label"
+        }
+    } catch { $script:notice = "[$key] Control failed; check service status" }
+    finally { $script:noticeUntil = (Get-Date).AddSeconds(8) }
+}
 
 function Start-Poll([switch]$ForceCooldown) {
     if ($pollState.inFlight) { return }
@@ -574,15 +668,15 @@ function Collect-Poll([datetime]$now) {
     if ($res) {
         $pollState.elapsedMs = [int]$res.elapsedMs
         if ($res.ok -and $res.data) {
+            if (-not $pollState.data -and -not $ExpandAll) {
+                $t = $res.data.teammates
+                $nodeExpanded['perf:evals'] = $false
+                $catExpanded.team = $t.available -and ($t.totals.total -gt 0 -or $t.totals.running -gt 0)
+            }
+            if ($ExpandAll -and -not $pollState.data) { Expand-Drawers $res.data }
             $pollState.data = $res.data
             $pollState.rawJson = [string]$res.raw
             $pollState.err = $null
-            if ($ExpandAll) {
-                foreach ($p in @($res.data.paid)) { $nodeExpanded["paid:$($p.pool)"] = $true }
-                foreach ($f in @($res.data.free)) { $nodeExpanded["free:$($f.id)"] = $true }
-                foreach ($x in @($res.data.calibration_matrix)) { $nodeExpanded["mat:$($x.pool):$($x.model)"] = $true }
-                foreach ($m in @($res.data.model_performance)) { $nodeExpanded["perf:$($m.provider):$($m.model)"] = $true }
-            }
         } else {
             $pollState.err = [string]$res.err
         }
@@ -618,8 +712,10 @@ function Render-Dashboard([datetime]$now) {
 
     # Header lines (pinned above scrollable body)
     $hdrLines = New-Object System.Collections.Generic.List[string]
-    $title = ' Provider Router Usage & Token Meter '
-    $clock = ' ' + $now.ToString('yyyy-MM-dd HH:mm:ss') + ' '
+    $dash = if ($Ascii) { '-' } else { [char]0x2014 }
+    $title = " Provider Router $dash Control Plane "
+    $sync = if ($paused) { 'PAUSED' } elseif ($pollState.inFlight) { 'SYNCING' } else { 'SYNC' }
+    $clock = ' ' + $now.ToString('yyyy-MM-dd HH:mm:ss') + "  $sync "
     $dashFill = [math]::Max(1, $boxW - 3 - $title.Length - $clock.Length)
     $hdrLines.Add("$($C.Cyan)$($G.TL)$($G.H)$($C.Bold)$($C.Bright)$title$($C.Reset)$($C.Cyan)$($G.H * $dashFill)$($C.Dim)$clock$($C.Cyan)$($G.TR)$($C.Reset)")
 
@@ -657,29 +753,50 @@ function Render-Dashboard([datetime]$now) {
     $freeReady = @($freeArr | Where-Object { $_.health -eq 'ready' }).Count
     $mLbl = Get-MetricLabel $metricMode
 
-    $sBits = New-Object System.Collections.Generic.List[string]
-    $sBits.Add($pollTxt)
     $gateway = Get-Prop $data 'gateway'
+    $team = Get-Prop $data 'teammates'
+    $swap = $localArr | Where-Object id -eq 'local-llama-swap' | Select-Object -First 1
+    $gwColor = $C.Dim; $gwStatus = 'UNCHECKED'; $gwStats = ''
     if ($gateway) {
-        $badge = $gateway.status
-        if ($badge -eq 'online') {
+        $gwStatus = $gateway.status.ToUpper().Replace('AUTH_REQUIRED','AUTH_REQ')
+        if ($gwStatus -eq 'ONLINE') {
             $gt = $gateway.totals
-            $badge += " ($($gt.success) ok, $($gt.provider_rate_limited_429 + $gt.policy_rate_limited_429) 429)"
+            $gwColor = $C.Green
+            $gwStats = " ($($gt.success) ok, $($gt.provider_rate_limited_429 + $gt.policy_rate_limited_429) 429)"
+        } elseif ($gwStatus -eq 'OFFLINE') { $gwColor = $C.Red }
+        elseif ($gwStatus -eq 'AUTH_REQ') { $gwColor = $C.Yellow }
+    }
+    $gpuColor = $C.Dim; $gpuText = 'UNCHECKED'; $registry = @()
+    if ($swap) {
+        $registry = @($swap.registered_models)
+        if (!$registry.Count) { $registry = @($swap.configured_models) }
+        switch ($swap.status) {
+            'idle' { $gpuColor = $C.Cyan; $gpuText = 'IDLE'; if ($registry.Count) { $gpuText += " (0/$($registry.Count))" } }
+            'loaded' { $gpuColor = $C.Green; $gpuText = 'LOADED: ' + $swap.loaded_models[0] }
+            'paused' { $gpuColor = $C.Bold + $C.BgWarn; $gpuText = 'PAUSED (503 LOCK)' }
+            'offline' { $gpuColor = $C.Red; $gpuText = 'OFFLINE' }
+            'auth_required' { $gpuText = 'AUTH_REQ' }
         }
-        $sBits.Add("Gateway: $badge")
     }
-    $sBits.Add("Paid: $($C.Green)$paidOk ok$($C.Reset)" + $(if ($paidCool -gt 0) { " $($C.Yellow)$paidCool cool$($C.Reset)" } else { '' }))
-    $sBits.Add("FreePool: $($C.Green)$freeReady$($C.Reset)/$($freeArr.Count) ready")
-    if ($wkCappedCnt -gt 0) {
-        $sBits.Add("$($C.Magenta)$wkCappedCnt wk-capped$($C.Reset)")
+    $runningCount = 0; $runCount = 0
+    if ($team) { $runningCount = $team.totals.running; $runCount = $team.totals.runs }
+    $keyed = @($freeArr | Where-Object key_saved).Count
+    $sep = " $($G.Dot) "
+    $infra = "${gwColor}Bifrost: $gwStatus$gwStats$($C.Reset)${sep}${gpuColor}GPU Swap: $gpuText$($C.Reset)${sep}Teammates: $runningCount running / $runCount runs"
+    $quota = "Paid: $paidOk ok $paidCool cool${sep}$wkCappedCnt wk-capped${sep}FreePool: $keyed/$($freeArr.Count) keyed${sep}Metric: $mLbl [M]${sep}$pollTxt"
+    if ((Strip-Ansi $infra).Length -gt $boxW - 4) {
+        $infra = "${gwColor}Bifrost: $gwStatus$($C.Reset)${sep}${gpuColor}GPU: $gpuText$($C.Reset)${sep}Teammates: $runningCount/$runCount"
+        if ((Strip-Ansi $infra).Length -gt $boxW - 4 -and $gpuText.StartsWith('LOADED:')) { $infra = $infra.Replace($gpuText,'LOADED') }
     }
-    $sBits.Add("$($C.Dim)Tok:$($C.Reset) $($C.Cyan)$mLbl$($C.Reset)")
-
-    $inner = '  ' + ($sBits -join "  $($C.Dim)$($G.Dot)$($C.Reset)  ")
-    $visLen = (Strip-Ansi $inner).Length
-    $padR = [math]::Max(0, ($boxW - 2) - $visLen)
-    $hdrLines.Add("$($C.Cyan)$($G.V)$($C.Reset)$inner$(' ' * $padR)$($C.Cyan)$($G.V)$($C.Reset)")
+    if ((Strip-Ansi $quota).Length -gt $boxW - 4) {
+        $quota = "Paid: $paidOk ok $paidCool cool $wkCappedCnt wk${sep}FreePool: $keyed/$($freeArr.Count)${sep}$mLbl [M]${sep}$pollTxt"
+    }
+    foreach ($line in $infra,$quota) {
+        $pad = ' ' * [math]::Max(0, $boxW - 3 - (Strip-Ansi $line).Length)
+        $hdrLines.Add("$($C.Cyan)$($G.V)$($C.Reset) $line$pad$($C.Cyan)$($G.V)$($C.Reset)")
+    }
     $hdrLines.Add("$($C.Cyan)$($G.BL)$($G.H * ($boxW - 2))$($G.BR)$($C.Reset)")
+    if ($now -lt $script:noticeUntil) { $hdrLines.Add("  $($C.Cyan)$script:notice$($C.Reset)") }
 
     # Build scrollable rows: each item = @{ text; nodeId }
     $rows = New-Object System.Collections.Generic.List[object]
@@ -709,7 +826,7 @@ function Render-Dashboard([datetime]$now) {
         $c1Arrow = if ($c1Open) { $G.Exp } else { $G.Col }
         $c1Hint = if ($c1Open) { "($($paidArr.Count) pools - Enter on a pool for token & eval drill-down)" } else { "($paidOk ok, $wkCappedCnt weekly-capped)" }
         Add-Row ''
-        Add-Row ("$($C.Bold)$($C.Cyan)[1] $c1Arrow PAID SUBSCRIPTIONS$($C.Reset)  $($C.Dim)$c1Hint$($C.Reset)") 'cat:paid'
+        Add-Row ("$($C.Bold)$($C.Cyan)[1] PAID SUBSCRIPTIONS $c1Arrow$($C.Reset)  $($C.Dim)$c1Hint$($C.Reset)") 'cat:paid'
 
         if ($c1Open) {
             $detailedReset = $boxW -ge 94
@@ -890,27 +1007,70 @@ function Render-Dashboard([datetime]$now) {
             }
         }
 
+        $arrow = if ($catExpanded.stack) { $G.Exp } else { $G.Col }
+        Add-Row ''
+        Add-Row "$($C.Bold)$($C.Cyan)[2] ROUTER GATEWAY & LOCAL GPU $arrow$($C.Reset)" 'cat:stack'
+        if ($catExpanded.stack) {
+            if ($gateway) {
+                $open = $nodeExpanded['gw:bifrost'] -or ($Once -and $gateway.providers.Count)
+                $arrow = if ($open) { $G.Exp } else { $G.Col }
+                $routes = $gateway.configured_routes
+                $hint = ''
+                if ($routes) {
+                    $hint = 'VKs: ' + (@($routes.virtual_keys.PSObject.Properties | ForEach-Object { $_.Name }) -join ', ')
+                    $vk = Get-Prop $routes.virtual_keys 'free-cloud'
+                    if (Get-Prop $vk 'request_max_limit') { $hint += " ($($vk.request_max_limit)/$(Get-Prop $vk 'request_reset_duration'))" }
+                }
+                $port = if ($gateway.url) { ([uri]$gateway.url).Port } else { 8080 }
+                $rowText = "  $arrow Bifrost Gateway (:$port)  $gwColor$gwStatus$($C.Reset)  $($gateway.detail -replace '^online ','')"
+                if ((Strip-Ansi $rowText).Length + $hint.Length + 4 -gt $boxW) {
+                    Add-Row $rowText 'gw:bifrost'
+                    Add-Row "    $($C.Dim)$hint$($C.Reset)"
+                } else { Add-Row "$rowText  $($C.Dim)$hint$($C.Reset)" 'gw:bifrost' }
+                if ($open) {
+                    Add-Row "    Gateway: $($gateway.status)  |  provider breakdown"
+                    foreach ($row in @($gateway.providers)) {
+                        $ms = if ($null -eq $row.avg_upstream_latency_ms) { '-' } else { [math]::Round($row.avg_upstream_latency_ms, 1) }
+                        Add-Row ("    $($row.provider): $($row.success) ok, $($row.provider_429) prov-429, $($row.policy_429) pol-429, $($row.other_errors) err, $($row.input_tokens + $row.output_tokens) tok, $ms avg ms, $($row.keys_up) keys up")
+                    }
+                    if ($routes) {
+                        Add-Row "    local: $($routes.local_providers -join ', ')"
+                        Add-Row "    free-cloud: $($routes.free_providers -join ', ')"
+                    }
+                }
+            } else { Add-Row '  Bifrost Gateway  UNCONFIGURED' }
+            if ($swap) {
+                $open = $nodeExpanded['local:llama-swap']
+                $arrow = if ($open) { $G.Exp } else { $G.Col }
+                $swapPort = if ($swap.url) { ([uri]$swap.url).Port } else { 8090 }
+                $detail = if ($swap.status -eq 'paused') { $gpuText } else { $swap.detail }
+                Add-Row "  $arrow llama-swap (:$swapPort)  $gpuColor$detail$($C.Reset)  [G] Gaming Lock" 'local:llama-swap'
+                if ($open) {
+                    Add-Row "    $($registry.Count) models: $($registry -join ', ')"
+                    Add-Row "    $($swap.url)"
+                }
+            } else { Add-Row '  llama-swap  UNCONFIGURED' }
+            foreach ($l in $localArr) {
+                if ($l.id -ne 'local-llama-swap') { Add-Row "    $($C.Dim)$($l.title)  $($l.status)  $($l.detail)$($C.Reset)" }
+            }
+        }
+
         # ===================================================================
-        # CATEGORY 2: FREE CLOUD ENDPOINTS (FreePool)
+        # CATEGORY 3: FREE CLOUD ENDPOINTS (FreePool)
         # ===================================================================
         $c2Open = [bool]$catExpanded['free']
         $c2Arrow = if ($c2Open) { $G.Exp } else { $G.Col }
         $fpDegr = @($freeArr | Where-Object { $_.health -eq 'degraded' }).Count
         $fpCat  = @($freeArr | Where-Object { $_.health -eq 'catalog_only' }).Count
         $fpBlk  = @($freeArr | Where-Object { $_.health -in @('blocked', 'needs_setup', 'suspended', 'no_key') }).Count
-        $c2Hint = "($freeReady ready, $fpDegr degraded, $fpCat catalog-only, $fpBlk blocked/setup - Press 2 or Enter)"
+        $c2Hint = "($freeReady ready, $fpDegr degraded, $fpCat catalog-only, $fpBlk blocked/setup - Press 3 or Enter)"
         Add-Row ''
-        Add-Row ("$($C.Bold)$($C.Green)[2] $c2Arrow FREE CLOUD ENDPOINTS (FreePool)$($C.Reset)  $($C.Dim)$c2Hint$($C.Reset)") 'cat:free'
+        Add-Row ("$($C.Bold)$($C.Green)[3] FREE CLOUD POOL $c2Arrow$($C.Reset)  $($C.Dim)$c2Hint$($C.Reset)") 'cat:free'
 
-        if ($gateway -and ($c2Open -or $Once)) {
-            Add-Row ("  $($C.Cyan)$($gateway.title)$($C.Reset)  $($gateway.detail)")
-            foreach ($row in @($gateway.providers)) {
-                $ms = if ($null -eq $row.avg_upstream_latency_ms) { '-' } else { [math]::Round($row.avg_upstream_latency_ms, 1) }
-                Add-Row ("    $($row.provider): $($row.success) ok, $($row.provider_429) prov-429, $($row.policy_429) pol-429, $($row.other_errors) err, $($row.input_tokens + $row.output_tokens) tok, $ms avg ms, $($row.keys_up) keys up")
-            }
-        }
         if ($c2Open) {
-            foreach ($f in $freeArr) {
+            $order = @{ ready=0; degraded=1; catalog_only=2; untested=3; no_key=4 }
+            $sortedFree = $freeArr | Sort-Object { -[int]$_.bifrost_wired }, { if ($order.ContainsKey($_.health)) { $order[$_.health] } else { 5 } }, id
+            foreach ($f in $sortedFree) {
                 $nid = "free:$($f.id)"
                 $isOpen = $nodeExpanded.ContainsKey($nid) -and [bool]$nodeExpanded[$nid]
                 $nArrow = if ($isOpen) { $G.Exp } else { $G.Col }
@@ -926,6 +1086,7 @@ function Render-Dashboard([datetime]$now) {
                 $estCol = if ($f.congestion_level -in @('HIGH', 'SEVERE') -or $f.health -in @('suspended', 'blocked')) { $C.Yellow }
                           elseif ($f.health -eq 'ready') { $C.Text } else { $C.Dim }
                 $nameCol = '{0,-21}' -f $f.title
+                if ($f.bifrost_wired) { $nameCol += " $($C.Cyan)[GW]$($C.Reset)" }
                 $mCnt = if ([int]$f.free_model_count -gt 0) { "$($f.model_count)m/$($f.free_model_count):f" }
                         elseif ([int]$f.model_count -gt 0) { "$($f.model_count)m" } else { '-' }
                 Add-Row ("  $($C.Dim)$nArrow$($C.Reset) $($C.Bright)$nameCol$($C.Reset) $hBadge $($C.Dim)$('{0,7}' -f $mCnt)$($C.Reset)  ${estCol}$estLeft$($C.Reset)") $nid
@@ -995,40 +1156,137 @@ function Render-Dashboard([datetime]$now) {
             }
         }
 
-        # ===================================================================
-        # CATEGORY 3: LOCAL INFERENCE (Zero-Cost Hardware)
-        # ===================================================================
-        $c3Open = [bool]$catExpanded['local']
-        $c3Arrow = if ($c3Open) { $G.Exp } else { $G.Col }
-        $upLocal = @($localArr | Where-Object { $_.status -in 'listening','loaded' }).Count
-        $locked = @($localArr | Where-Object { $_.status -eq 'paused' }).Count
-        $lockHint = if ($locked) { "$locked PAUSED, " } else { '' }
-        $c3Hint = "($upLocal active, ${lockHint}$($localArr.Count) hosts - Press 3 or Enter)"
+        $arrow = if ($catExpanded.team) { $G.Exp } else { $G.Col }
+        $hint = if ($team.available) { "$($team.totals.total) runs" } else { 'unavailable' }
         Add-Row ''
-        Add-Row ("$($C.Bold)$($C.Blue)[3] $c3Arrow LOCAL INFERENCE (Zero-Cost Hardware)$($C.Reset)  $($C.Dim)$c3Hint$($C.Reset)") 'cat:local'
-
-        if ($c3Open -or $Once) {
-            foreach ($l in $localArr) {
-                $stCol = switch ($l.status) {
-                    'listening' { $C.Green }
-                    'loaded'    { $C.Green }
-                    'paused'    { $C.Yellow }
-                    'offline'   { $C.Red }
-                    default     { $C.Dim }
+        Add-Row "$($C.Bold)$($C.Magenta)[4] TEAMMATES & MODEL LEDGER $arrow$($C.Reset)  $hint" 'cat:team'
+        if ($catExpanded.team) {
+            Add-Row "  $($C.Bold)Hermes Teammates (default)  $runningCount running$($C.Reset)"
+            $roleFmt = '    {0,-18} {1,-33} {2,14} {3,9} {4,8}  {5}'
+            Add-Row ($roleFmt -f 'Role','Route / Model','Runs (OK/Fail)','Tokens','Avg Dur','Last Status')
+            foreach ($role in $team.by_role) {
+                $dur = if ($null -eq $role.avg_duration_s) { '-' } else { '{0:0.#}s' -f $role.avg_duration_s }
+                $stats = "$($role.runs) ($($role.succeeded)/$($role.failed))"
+                $route = "$($role.route) / $($role.model)"
+                Add-Row ($roleFmt -f (Clip-Visible $role.teammate 18),(Clip-Visible $route 33),$stats,(Fmt-Tokens $role.tokens_total),$dur,$role.last_status)
+            }
+            $arrow = if ($nodeExpanded['team:recent']) { $G.Exp } else { $G.Col }
+            Add-Row "  $arrow Recent runs ($($team.recent_runs.Count))" 'team:recent'
+            if ($nodeExpanded['team:recent']) {
+                foreach ($recent in $team.recent_runs) {
+                    Add-Row "    $($recent.created_utc)  $($recent.run_id)  $($recent.teammate)  $($recent.status)  $(Fmt-Tokens $recent.tokens_total) tok"
                 }
-                $stTag = "${stCol}$('{0,-10}' -f $l.status.ToUpper())$($C.Reset)"
-                Add-Row ("  $($C.Dim)$($G.Dot)$($C.Reset) $($C.Bright)$('{0,-36}' -f $l.title)$($C.Reset) $stTag  $($C.Dim)$($l.detail)$($C.Reset)")
+            }
+            foreach ($run in $team.active_runs) {
+                $elapsed = if ($null -ne $run.elapsed_s) { Fmt-Span ([timespan]::FromSeconds($run.elapsed_s)) } else { '-' }
+                Add-Row "  $($C.Cyan)RUNNING  $($run.teammate)  $($run.model)  $($run.route)  $elapsed$($C.Reset)"
+            }
+            $fmt = '{0,-23} {1,-22} {2,12} {3,6} {4,8}  {5}'
+            if ($team.by_model.Count) {
+                Add-Row ('    ' + ($fmt -f 'Model','Route/Tier','Runs ok/fail','Rate','Avg Dur','Tokens tot (in/out/cache)'))
+            }
+            foreach ($m in $team.by_model) {
+                $id = "team:$($m.route):$($m.model)"
+                $arrow = if ($nodeExpanded[$id]) { $G.Exp } else { $G.Col }
+                $rate = if ($null -ne $m.success_rate) { "$($m.success_rate)%" } else { '-' }
+                $dur = if ($null -ne $m.avg_duration_s) { '{0:0.#}s' -f $m.avg_duration_s } else { '-' }
+                $tokens = "$(Fmt-Tokens $m.tokens_total) ($(Fmt-Tokens $m.tokens_in)/$(Fmt-Tokens $m.tokens_out)/$(Fmt-Tokens $m.tokens_cache_read))"
+                $stats = "$($m.runs) $($m.succeeded)/$($m.failed)"
+                Add-Row ("  $arrow " + ($fmt -f $m.model,"$($m.route)/$($m.tier)",$stats,$rate,$dur,$tokens)) $id
+                if ($nodeExpanded[$id]) {
+                    foreach ($r in $team.recent) {
+                        if ($r.route -ne $m.route -or $r.provider -ne $m.provider -or $r.model -ne $m.model) { continue }
+                        $dur = if ($null -ne $r.duration_s) { '{0:0.#}s' -f $r.duration_s } else { '-' }
+                        Add-Row "      $($r.teammate)  $($r.status)  $($r.outcome)  $dur  $(Fmt-Tokens $r.tokens_total) tok  $($r.usage_issue)"
+                    }
+                }
+            }
+        }
+        if ($catExpanded.team -and $perfArr.Count) {
+            $arrow = if ($nodeExpanded['perf:evals']) { $G.Exp } else { $G.Col }
+            $evTot = Get-Prop $data 'eval_totals'
+            $evSummaryTxt = if ($evTot) { "$($evTot.accepted) acc / $($evTot.partial) part / $($evTot.rejected) rej / $($evTot.blocked) blk" } else { '' }
+            Add-Row "  $($C.Dim)$($G.H * ($boxW - 6))$($C.Reset)"
+            Add-Row "  $arrow Model Performance & Quiz Ledger ($($perfArr.Count) models)  $evSummaryTxt  sort:$perfSort [S]" 'perf:evals'
+        }
+        if ($catExpanded.team -and $nodeExpanded['perf:evals'] -and $perfArr.Count) {
+            $sortedPerf = switch ($perfSort) {
+                'accept'  { @($perfArr | Sort-Object { if ($null -eq $_.work.accept_rate) { -1 } else { -1 * [double]$_.work.accept_rate } }, { -1 * [int]$_.work.accepted }) }
+                'latency' { @($perfArr | Sort-Object { if ($null -eq $_.p50_ms) { 1e9 } else { [double]$_.p50_ms } }) }
+                'tps'     { @($perfArr | Sort-Object { if ($null -eq $_.tok_per_s) { -1 } else { -1 * [double]$_.tok_per_s } }) }
+                default   { $perfArr }
+            }
+
+            Add-Row ("    $($C.Dim)$('{0,-31}' -f 'Model') $('{0,-12}' -f 'Prov/Tier')  $('{0,-14}' -f 'Work A/P/R/B')  $('{0,-11}' -f 'Quiz')  $('{0,-6}' -f 'Ping')  $('{0,6}' -f 'p50')  $('{0,7}' -f 'Tok/s')$($C.Reset)")
+            Add-Row ("    $($C.Dim)$($G.H * ([math]::Min($boxW - 6, 102)))$($C.Reset)")
+
+            foreach ($mp in $sortedPerf) {
+                $mid = "perf:$($mp.provider):$($mp.model)"
+                $mOpen = $nodeExpanded.ContainsKey($mid) -and [bool]$nodeExpanded[$mid]
+                $mArr = if ($mOpen) { $G.Exp } else { $G.Col }
+
+                $modelLabel = [string]$mp.model
+                if ($modelLabel.Length -gt 31) { $modelLabel = $modelLabel.Substring(0, 30) + '~' }
+                $pt = "$($mp.provider)/$($mp.tier)"
+                if ($pt.Length -gt 12) { $pt = $pt.Substring(0, 12) }
+
+                $w = $mp.work
+                $wTot = [int]$w.accepted + [int]$w.partial + [int]$w.rejected + [int]$w.blocked
+                $wStr = if ($wTot -gt 0) {
+                    $pctS = if ($null -ne $w.accept_rate) { " $([int][math]::Round([double]$w.accept_rate))%" } else { '' }
+                    "$($w.accepted)/$($w.partial)/$($w.rejected)/$($w.blocked)$pctS"
+                } else { '-' }
+
+                $q = $mp.quiz
+                $qStr = if ([int]$q.possible -gt 0) { "$($q.correct)/$($q.possible) ans" }
+                        elseif ([int]$q.token_limit -gt 0) { 'tok_limit' }
+                        elseif ([int]$q.errors -gt 0) { 'err/503' }
+                        else { '-' }
+
+                $pg = $mp.ping
+                $pgStr = if ([int]$pg.runs -gt 0) { "$($pg.passes)/$($pg.runs)" } else { '-' }
+                $latS = if ($null -ne $mp.p50_ms) { "$([math]::Round([double]$mp.p50_ms / 1000.0, 2))s" } else { '-' }
+                $tpsS = if ($null -ne $mp.tok_per_s) { "$([math]::Round([double]$mp.tok_per_s)) t/s" } else { '-' }
+
+                $wCol = if ($null -ne $w.accept_rate -and [double]$w.accept_rate -ge 75) { $C.Green }
+                        elseif ($null -ne $w.accept_rate -and [double]$w.accept_rate -ge 40) { $C.Yellow }
+                        elseif ($wTot -gt 0) { $C.Red } else { $C.Dim }
+                $tCol = switch ($mp.tier) { 'paid' { $C.Cyan } 'free' { $C.Green } default { $C.Blue } }
+
+                Add-Row ("  $($C.Dim)$mArr$($C.Reset) $($C.Bright)$('{0,-31}' -f $modelLabel)$($C.Reset) ${tCol}$('{0,-12}' -f $pt)$($C.Reset)  ${wCol}$('{0,-14}' -f $wStr)$($C.Reset)  $('{0,-11}' -f $qStr)  $('{0,-6}' -f $pgStr)  $('{0,6}' -f $latS)  $('{0,7}' -f $tpsS)") $mid
+
+                if ($mOpen) {
+                    $rolesTxt = if (@($mp.roles).Count -gt 0) { (@($mp.roles) -join ', ') } else { 'ping/quiz only' }
+                    $tokAcc = if ($null -ne $w.avg_tok_per_accept) { "$(Fmt-Tokens $w.avg_tok_per_accept) tok/acc" } else { 'n/a' }
+                    $qEff = if ($null -ne $w.est_accepts_per_1pct_wk) { "~$($w.est_accepts_per_1pct_wk) acc / 1% wk" } else { '' }
+                    $extra = (@("roles: $rolesTxt", "checked: $($w.checked)", "major-corr: $($w.major_corr)", "avg: $tokAcc", $qEff) | Where-Object { $_ }) -join " $($G.Dot) "
+                    Add-Row ("    $($C.Dim)$($G.Branch) Metrics: $extra$($C.Reset)")
+                    $tList = @()
+                    if ($null -ne (Get-Prop $mp 'tasks')) { $tList = @($mp.tasks) }
+                    if ($tList.Count -gt 0) {
+                        for ($ti = 0; $ti -lt $tList.Count; $ti++) {
+                            $tk = $tList[$ti]
+                            $ttc = if ($ti -eq $tList.Count - 1) { $G.Last } else { $G.Branch }
+                            $tTok = if ($null -ne $tk.tokens) { "$(Fmt-Tokens $tk.tokens) tok" } else { '' }
+                            $tMs  = if ($null -ne $tk.ms) { "$([math]::Round([double]$tk.ms / 1000.0, 1))s" } else { '' }
+                            $oCol = if ($tk.outcome -eq 'accepted') { $C.Green } elseif ($tk.outcome -eq 'partial') { $C.Yellow } else { $C.Red }
+                            Add-Row ("    $($C.Dim)$ttc$($C.Reset) $($tk.task) [$($tk.role)] -> ${oCol}$($tk.outcome)$($C.Reset) $($C.Dim)($($tk.verif), corr=$($tk.corr)) $tTok $tMs$($C.Reset)")
+                        }
+                    } else {
+                        Add-Row ("    $($C.Dim)$($G.Last) Last ping: $($pg.last) $($G.Dot) server/congestion errs: $($mp.server_errs)$($C.Reset)")
+                    }
+                }
             }
         }
 
         # ===================================================================
-        # CATEGORY 4: TOKEN-TO-QUOTA CALIBRATION MATRIX (Weekly-Normalized!)
+        # CATEGORY 5: TOKEN-TO-QUOTA CALIBRATION MATRIX (Weekly-Normalized!)
         # ===================================================================
         $c4Open = [bool]$catExpanded['matrix']
         $c4Arrow = if ($c4Open) { $G.Exp } else { $G.Col }
         $c4Hint = "($($matArr.Count) routes $($G.Dot) $mLbl tok $($G.Dot) weekly-norm *mo/4.35 $($G.Dot) [M] Eq/Tot/IO/Out)"
         Add-Row ''
-        Add-Row ("$($C.Bold)$($C.Yellow)[4] $c4Arrow TOKEN-TO-QUOTA CALIBRATION MATRIX$($C.Reset)  $($C.Dim)$c4Hint$($C.Reset)") 'cat:matrix'
+        Add-Row ("$($C.Bold)$($C.Yellow)[5] TOKEN-TO-QUOTA CALIBRATION MATRIX $c4Arrow$($C.Reset)  $($C.Dim)$c4Hint$($C.Reset)") 'cat:matrix'
 
         if ($c4Open) {
             $perKey  = Get-MetricProp $metricMode ''
@@ -1131,87 +1389,6 @@ function Render-Dashboard([datetime]$now) {
                 }
             }
         }
-
-        # ===================================================================
-        # CATEGORY 5: MODEL-BY-MODEL PERFORMANCE LEDGER (Paid + Free + Local)
-        # ===================================================================
-        $c5Open = [bool]$catExpanded['perf']
-        $c5Arrow = if ($c5Open) { $G.Exp } else { $G.Col }
-        $evTot = Get-Prop $data 'eval_totals'
-        $evSummaryTxt = if ($evTot) { "$($evTot.accepted) acc / $($evTot.partial) part / $($evTot.rejected) rej / $($evTot.blocked) blk" } else { '' }
-        $c5Hint = "($($perfArr.Count) models $($G.Dot) $evSummaryTxt $($G.Dot) sort:$perfSort [S])"
-        Add-Row ''
-        Add-Row ("$($C.Bold)$($C.Magenta)[5] $c5Arrow MODEL-BY-MODEL PERFORMANCE LEDGER$($C.Reset)  $($C.Dim)$c5Hint$($C.Reset)") 'cat:perf'
-
-        if ($c5Open -and $perfArr.Count -gt 0) {
-            $sortedPerf = switch ($perfSort) {
-                'accept'  { @($perfArr | Sort-Object { if ($null -eq $_.work.accept_rate) { -1 } else { -1 * [double]$_.work.accept_rate } }, { -1 * [int]$_.work.accepted }) }
-                'latency' { @($perfArr | Sort-Object { if ($null -eq $_.p50_ms) { 1e9 } else { [double]$_.p50_ms } }) }
-                'tps'     { @($perfArr | Sort-Object { if ($null -eq $_.tok_per_s) { -1 } else { -1 * [double]$_.tok_per_s } }) }
-                default   { $perfArr }
-            }
-
-            Add-Row ("    $($C.Dim)$('{0,-31}' -f 'Model') $('{0,-12}' -f 'Prov/Tier')  $('{0,-14}' -f 'Work A/P/R/B')  $('{0,-11}' -f 'Quiz')  $('{0,-6}' -f 'Ping')  $('{0,6}' -f 'p50')  $('{0,7}' -f 'Tok/s')$($C.Reset)")
-            Add-Row ("    $($C.Dim)$($G.H * ([math]::Min($boxW - 6, 102)))$($C.Reset)")
-
-            foreach ($mp in $sortedPerf) {
-                $mid = "perf:$($mp.provider):$($mp.model)"
-                $mOpen = $nodeExpanded.ContainsKey($mid) -and [bool]$nodeExpanded[$mid]
-                $mArr = if ($mOpen) { $G.Exp } else { $G.Col }
-
-                $mLbl = [string]$mp.model
-                if ($mLbl.Length -gt 31) { $mLbl = $mLbl.Substring(0, 30) + '~' }
-                $pt = "$($mp.provider)/$($mp.tier)"
-                if ($pt.Length -gt 12) { $pt = $pt.Substring(0, 12) }
-
-                $w = $mp.work
-                $wTot = [int]$w.accepted + [int]$w.partial + [int]$w.rejected + [int]$w.blocked
-                $wStr = if ($wTot -gt 0) {
-                    $pctS = if ($null -ne $w.accept_rate) { " $([int][math]::Round([double]$w.accept_rate))%" } else { '' }
-                    "$($w.accepted)/$($w.partial)/$($w.rejected)/$($w.blocked)$pctS"
-                } else { '-' }
-
-                $q = $mp.quiz
-                $qStr = if ([int]$q.possible -gt 0) { "$($q.correct)/$($q.possible) ans" }
-                        elseif ([int]$q.token_limit -gt 0) { 'tok_limit' }
-                        elseif ([int]$q.errors -gt 0) { 'err/503' }
-                        else { '-' }
-
-                $pg = $mp.ping
-                $pgStr = if ([int]$pg.runs -gt 0) { "$($pg.passes)/$($pg.runs)" } else { '-' }
-                $latS = if ($null -ne $mp.p50_ms) { "$([math]::Round([double]$mp.p50_ms / 1000.0, 2))s" } else { '-' }
-                $tpsS = if ($null -ne $mp.tok_per_s) { "$([math]::Round([double]$mp.tok_per_s)) t/s" } else { '-' }
-
-                $wCol = if ($null -ne $w.accept_rate -and [double]$w.accept_rate -ge 75) { $C.Green }
-                        elseif ($null -ne $w.accept_rate -and [double]$w.accept_rate -ge 40) { $C.Yellow }
-                        elseif ($wTot -gt 0) { $C.Red } else { $C.Dim }
-                $tCol = switch ($mp.tier) { 'paid' { $C.Cyan } 'free' { $C.Green } default { $C.Blue } }
-
-                Add-Row ("  $($C.Dim)$mArr$($C.Reset) $($C.Bright)$('{0,-31}' -f $mLbl)$($C.Reset) ${tCol}$('{0,-12}' -f $pt)$($C.Reset)  ${wCol}$('{0,-14}' -f $wStr)$($C.Reset)  $('{0,-11}' -f $qStr)  $('{0,-6}' -f $pgStr)  $('{0,6}' -f $latS)  $('{0,7}' -f $tpsS)") $mid
-
-                if ($mOpen) {
-                    $rolesTxt = if (@($mp.roles).Count -gt 0) { (@($mp.roles) -join ', ') } else { 'ping/quiz only' }
-                    $tokAcc = if ($null -ne $w.avg_tok_per_accept) { "$(Fmt-Tokens $w.avg_tok_per_accept) tok/acc" } else { 'n/a' }
-                    $qEff = if ($null -ne $w.est_accepts_per_1pct_wk) { "~$($w.est_accepts_per_1pct_wk) acc / 1% wk" } else { '' }
-                    $extra = (@("roles: $rolesTxt", "checked: $($w.checked)", "major-corr: $($w.major_corr)", "avg: $tokAcc", $qEff) | Where-Object { $_ }) -join " $($G.Dot) "
-                    Add-Row ("    $($C.Dim)$($G.Branch) Metrics: $extra$($C.Reset)")
-                    $tList = @()
-                    if ($null -ne (Get-Prop $mp 'tasks')) { $tList = @($mp.tasks) }
-                    if ($tList.Count -gt 0) {
-                        for ($ti = 0; $ti -lt $tList.Count; $ti++) {
-                            $tk = $tList[$ti]
-                            $ttc = if ($ti -eq $tList.Count - 1) { $G.Last } else { $G.Branch }
-                            $tTok = if ($null -ne $tk.tokens) { "$(Fmt-Tokens $tk.tokens) tok" } else { '' }
-                            $tMs  = if ($null -ne $tk.ms) { "$([math]::Round([double]$tk.ms / 1000.0, 1))s" } else { '' }
-                            $oCol = if ($tk.outcome -eq 'accepted') { $C.Green } elseif ($tk.outcome -eq 'partial') { $C.Yellow } else { $C.Red }
-                            Add-Row ("    $($C.Dim)$ttc$($C.Reset) $($tk.task) [$($tk.role)] -> ${oCol}$($tk.outcome)$($C.Reset) $($C.Dim)($($tk.verif), corr=$($tk.corr)) $tTok $tMs$($C.Reset)")
-                        }
-                    } else {
-                        Add-Row ("    $($C.Dim)$($G.Last) Last ping: $($pg.last) $($G.Dot) server/congestion errs: $($mp.server_errs)$($C.Reset)")
-                    }
-                }
-            }
-        }
     }
 
     # Clamp selection index
@@ -1246,8 +1423,8 @@ function Render-Dashboard([datetime]$now) {
     $ftrLines = New-Object System.Collections.Generic.List[string]
     if (-not $Once) {
         $ftrLines.Add("$($C.Dim)$($G.H * $boxW)$($C.Reset)")
-        $pLbl = if ($paused) { '[P] Resume' } else { '[P] Pause' }
-        $ftrLines.Add("  $($C.Cyan)[Up/Dn]$($C.Reset)$($C.Dim) Nav  $($C.Cyan)[Enter]$($C.Reset)$($C.Dim) Toggle  $($C.Cyan)[1-5]$($C.Reset)$($C.Dim) Cats  $($C.Cyan)[E/X]$($C.Reset)$($C.Dim) All  $($C.Cyan)[M]$($C.Reset)$($C.Dim) Tok  $($C.Cyan)[S]$($C.Reset)$($C.Dim) Sort  $($C.Cyan)[R]$($C.Reset)$($C.Dim) Ref  $($C.Cyan)$pLbl$($C.Reset)$($C.Dim)  $($C.Cyan)[Q]$($C.Reset)$($C.Dim) Quit$($C.Reset)")
+        $ftrLines.Add("$($C.Cyan)[Up/Dn J/K] Move  [Enter/Space] Toggle  [Left/Right] Fold  [1-5] Panels  [E/X] All  [Q/Esc] Quit$($C.Reset)")
+        $ftrLines.Add("$($C.Cyan)[G] GPU Lock  [B] Bifrost  [L] SwapUI  [M] Metric  [S] Sort  [D] Detail  [R] Refresh  [P] Pause$($C.Reset)")
     }
 
     $maxCols = $winW - 1
@@ -1331,6 +1508,7 @@ try {
     while ($running) {
         $now = Get-Date
         $dirty = Collect-Poll $now
+        if ($script:pollAgain -and -not $pollState.inFlight) { $script:pollAgain = $false; Start-Poll }
 
         # Scheduled poll + early one-shot poll when any active reset timer crosses 0
         if (-not $paused -and -not $pollState.inFlight) {
@@ -1372,21 +1550,19 @@ try {
                         'RightArrow' { if ($script:SelectableIds.Count -gt 0) { Set-NodeExpanded ([string]$script:SelectableIds[$script:selectedIdx]) $true } }
                         'LeftArrow'  { if ($script:SelectableIds.Count -gt 0) { Set-NodeExpanded ([string]$script:SelectableIds[$script:selectedIdx]) $false } }
                         'D1'         { $catExpanded['paid']   = -not $catExpanded['paid'] }
-                        'D2'         { $catExpanded['free']   = -not $catExpanded['free'] }
-                        'D3'         { $catExpanded['local']  = -not $catExpanded['local'] }
-                        'D4'         { $catExpanded['matrix'] = -not $catExpanded['matrix'] }
-                        'D5'         { $catExpanded['perf']   = -not $catExpanded['perf'] }
+                        'D2'         { Toggle-Node 'cat:stack' }
+                        'D3'         { Toggle-Node 'cat:free' }
+                        'D4'         { Toggle-Node 'cat:team' }
+                        'D5'         { Toggle-Node 'cat:matrix' }
+                        'G'          { Invoke-Control 'G' }
+                        'B'          { Invoke-Control 'B' }
+                        'L'          { Invoke-Control 'L' }
                         'S'          {
                             $perfSort = switch ($perfSort) { 'default' { 'accept' } 'accept' { 'latency' } 'latency' { 'tps' } default { 'default' } }
                         }
                         'E'          {
                             foreach ($ck in @($catExpanded.Keys)) { $catExpanded[$ck] = $true }
-                            if ($pollState.data) {
-                                foreach ($p in @($pollState.data.paid)) { $nodeExpanded["paid:$($p.pool)"] = $true }
-                                foreach ($f in @($pollState.data.free)) { $nodeExpanded["free:$($f.id)"] = $true }
-                                foreach ($x in @($pollState.data.calibration_matrix)) { $nodeExpanded["mat:$($x.pool):$($x.model)"] = $true }
-                                foreach ($m in @($pollState.data.model_performance)) { $nodeExpanded["perf:$($m.provider):$($m.model)"] = $true }
-                            }
+                            if ($pollState.data) { Expand-Drawers $pollState.data }
                         }
                         'X'          {
                             foreach ($ck in @($catExpanded.Keys)) { $catExpanded[$ck] = $false }

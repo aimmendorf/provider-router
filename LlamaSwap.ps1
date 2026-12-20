@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('status','running','pause','resume','unload','start','stop','validate','install','init-key')]
+    [ValidateSet('status','running','pause','resume','unload','start','stop','validate','install','init-key','copy-key')]
     [string]$Action = 'status',
     [string]$DataDir = '',
     [string]$Config = '',
@@ -183,6 +183,11 @@ try {
                 $info.models = $snapshot.models
             } catch { $info['detail'] = $_.Exception.GetType().Name }
             Report $info
+        }
+        'copy-key' {
+            if (!$key) { throw 'Set MAIN_SWAP_KEY or run init-key.' }
+            Set-Clipboard -Value $key
+            Report @{ copied = $true }
         }
         'stop' { Stop-Swap $managed; Report @{ stopped = $true } }
         'running' { Report (Invoke-Swap '/running') }

@@ -30,9 +30,30 @@ DPAPI files. Direct Python polling requires the environment variables.
 `-NoNetwork` skips polling, including local services. For offline replay use
 `--llama-swap-live-json` and `--bifrost-live-json` in Python, or set
 `PROVIDER_ROUTER_LLAMA_SWAP_LIVE_JSON` and `PROVIDER_ROUTER_BIFROST_LIVE_JSON`
-to sanitized snapshots. Section 3 shows loaded models, TTL and the pause lock.
-Section 2 distinguishes provider and policy 429s; latency is the mean of
-reported model averages and key health is counted once per provider.
+to sanitized snapshots.
+
+TUI v2: [1] paid subscriptions and coupled windows; [2] Bifrost gateway,
+provider vs policy 429s and local GPU lifecycle; [3] free cloud pool (wired
+routes first); [4] Hermes Teammates by role, recent runs and the unified
+model ledger ([S] sorts by acceptance, latency or throughput);
+[5] weekly capacity, calibration and subscription totals. Press Enter for
+row details. In interactive mode [G] pauses llama-swap and unloads models
+(503 gaming lock), or resumes it. [B] and [L] open Bifrost and llama-swap
+in Brave or the default browser. Offline mode disables the lock control.
+
+The ledger reads only operational columns of `runs` from
+`%LOCALAPPDATA%\hermes\plugin-data\hermes-teammates\data.db` in read-only
+mode. Override with `--teammates-db` or `PROVIDER_ROUTER_TEAMMATES_DB`.
+Final, issue-free agy-acp usage contributes to paid calibration.
+
+Live polls atomically replace `<DataDir>/latest-snapshot.json` (schema_version: 1).
+Consumers should check `observed_utc` for freshness. The bridge contains `paid`
+by pool and window, `gateway` totals and routes, `local.llama_swap` state and
+model names, and `teammates` counts only. No prompts, results or credentials.
+`--no-network` preserves the live file unless `--write-latest` is explicit.
+Use `--no-write-latest` to suppress publication on a live poll. The full CLI
+snapshot also has `schema_version: 1`; `teammates.by_role` and the ten newest
+`recent_runs` are local metadata, not part of the compact bridge.
 
 ### Storage
 
@@ -54,6 +75,16 @@ outside Git. `FreePool` holds catalogs, performance records and Windows
 user-bound DPAPI credentials.
 
 ## Track 2: local Bifrost gateway
+
+For dashboard auth, run `.\Bifrost.ps1 copy-setup-token` after `init-tokens`.
+Paste the token into the loopback setup page, finish creating the admin at
+`/login`, then clear the clipboard. Run `.\Bifrost.ps1 save-admin -AdminUser admin`
+with the chosen username and enter the password at the secure prompt. Use the
+same `-DataDir` throughout. The username is stored in `bifrost/admin-user.txt`;
+`admin-pass.dpapi` is sealed for the current Windows user. Repeat after rotation.
+Provisioning, metrics and dashboard polling prefer `BIFROST_ADMIN_USERNAME` and
+`BIFROST_ADMIN_PASSWORD`, then saved credentials, then the setup token for fresh
+instances. Login sessions stay in memory. Avoid passwords in command history.
 
 `Bifrost.ps1 install` verifies SHA-256 for v2.9.2. Run `init-tokens`, copy
 `configs/bifrost.example.json` to `<DataDir>\bifrost\spec.json`, review
@@ -91,6 +122,7 @@ review the model files and keep the store on persistent disk. Use the same
 .\LlamaSwap.ps1 validate
 .\LlamaSwap.ps1 start
 .\LlamaSwap.ps1 status -Json
+.\LlamaSwap.ps1 copy-key         # copy API key to clipboard for /ui/ login
 .\LlamaSwap.ps1 pause
 .\LlamaSwap.ps1 unload
 .\LlamaSwap.ps1 resume

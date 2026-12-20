@@ -94,6 +94,51 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
             provider_rate_limited_429=2, policy_rate_limited_429=1, other_errors=4,
             avg_upstream_latency_ms=50, keys_up=1)}})
 
+    def test_admin_cookie_and_setup_fallback(self):
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                calls.append((self.path, payload == dict(username='fixture-user', password='fixture-pass')))
+                self.send_response(200)
+                self.send_header('Set-Cookie', 'token=fixture-session; HttpOnly; Path=/')
+                self.end_headers()
+                self.wfile.write(b'{"message":"ok"}')
+
+            def do_GET(self):
+                bearer = self.headers.get('Authorization') == 'Bearer fixture-session'
+                setup = self.headers.get('X-Bifrost-Setup-Token') == 'fixture-setup'
+                calls.append((self.path, bearer, setup))
+                self.send_response(401 if self.path.endswith('/denied') else 200)
+                self.end_headers()
+                self.wfile.write(b'fixture-pass' if self.path.endswith('/denied') else b'{}')
+
+        log = io.StringIO()
+        with HTTPServer(('127.0.0.1', 0), Handler) as server, patch.dict(os.environ, clear=True):
+            thread = threading.Thread(target=server.serve_forever, args=(.01,))
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{server.server_port}'
+                with redirect_stdout(log), redirect_stderr(log):
+                    bf.request(base, 'fixture-setup', '/metrics')
+                    os.environ.update(BIFROST_ADMIN_USERNAME='fixture-user', BIFROST_ADMIN_PASSWORD='fixture-pass')
+                    session = {}
+                    for path in ['/api/providers', '/api/governance/virtual-keys', '/metrics']:
+                        bf.request(base, 'fixture-setup', path, session=session)
+                    with self.assertRaisesRegex(RuntimeError, 'HTTP 401') as failure:
+                        bf.request(base, '', '/api/denied', session=session)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertNotIn('fixture-', log.getvalue() + str(failure.exception))
+        self.assertEqual(calls[:2], [('/metrics', False, True), ('/api/session/login', True)])
+        self.assertEqual(calls[2:], [(path, True, False) for path in
+                         ['/api/providers', '/api/governance/virtual-keys', '/metrics', '/api/denied']])
+
     def test_provision(self):
         providers, keys, virtual = {}, {}, {}
         calls = []
@@ -181,6 +226,10 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
                 self.assertTrue(sealed)
                 invoke('init-tokens')
                 self.assertEqual(sealed, path.read_bytes())
+                self.assertEqual(invoke('save-admin', '-AdminPass', 'fixture-pass'),
+                                 {'ok': True, 'action': 'save-admin'})
+                self.assertEqual((path.parent / 'admin-user.txt').read_text(), 'admin')
+                self.assertNotIn(b'fixture-pass', (path.parent / 'admin-pass.dpapi').read_bytes())
 
 
 if __name__ == '__main__':

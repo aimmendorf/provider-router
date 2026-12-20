@@ -8,6 +8,7 @@ Never send a cross-tier fallback. Both non-chat routes need upstream Responses.
 import argparse
 from contextlib import contextmanager
 import http.client
+from http.cookies import SimpleCookie
 import http.server
 import json
 import os
@@ -120,17 +121,42 @@ def render_bifrost_config(spec: dict, metadata_url=None):
     return dict(client={k: True for k in FLAGS}, framework=dict(pricing=pricing))
 
 
-def request(base_url, token, path, method='GET', data=None):
+def _admin():
+    return os.getenv('BIFROST_ADMIN_USERNAME'), os.getenv('BIFROST_ADMIN_PASSWORD')
+
+
+def request(base_url, token, path, method='GET', data=None, *, session=None):
+    user, password = _admin()
+    if user and password and (path.startswith('/api/') or path == '/metrics'):
+        if session is None:
+            session = {}
+        if base_url not in session:
+            session[base_url] = _send(base_url, {}, '/api/session/login', 'POST',
+                                      dict(username=user, password=password))
+        headers = {'Authorization': 'Bearer ' + session[base_url]}
+    else:
+        headers = {'X-Bifrost-Setup-Token': token or ''}
+    return _send(base_url, headers, path, method, data)
+
+
+def _send(base_url, headers, path, method, data):
     # No environment proxies, redirects or server error bodies.
     u = urlsplit(normalize_bare_origin(base_url))
     require(u.hostname in LOOPBACK and u.scheme == 'http' and not u.path, 'Loopback API required')
     conn = http.client.HTTPConnection(str(u.hostname), u.port, timeout=15)
     try:
         conn.request(method, path, json.dumps(data) if data is not None else None,
-                     {'X-Bifrost-Setup-Token': token, 'Content-Type': 'application/json'})
+                     {**headers, 'Content-Type': 'application/json'})
         resp = conn.getresponse()
         if not 200 <= resp.status < 300:
             raise RuntimeError(f'{method} {path} returned HTTP {resp.status}')
+        if path == '/api/session/login':
+            # v2.9.2 returns only a message in JSON; the session is an HTTP cookie.
+            cookies = SimpleCookie()
+            for header in resp.headers.get_all('Set-Cookie', []):
+                cookies.load(header)
+            require('token' in cookies and cookies['token'].value, 'Missing admin session')
+            return cookies['token'].value
         body = resp.read().decode()
         return body if path == '/metrics' else json.loads(body or '{}')
     finally:
@@ -139,10 +165,11 @@ def request(base_url, token, path, method='GET', data=None):
 
 def provision(base_url, setup_token, spec, env_keys, *, emit_keys=False):
     validate_spec(spec)
-    require(setup_token, 'Setup token required')
+    require(setup_token or all(_admin()), 'Setup token required')
+    session = {}
 
     def api(path, *args):
-        return request(base_url, setup_token, path, *args)
+        return request(base_url, setup_token, path, *args, session=session)
 
     def upsert(path, payload, ident):
         return api(path + '/' + str(ident), 'PUT', payload) if ident else api(path, 'POST', payload)
@@ -342,7 +369,7 @@ def main():
     args = parser.parse_args()
     spec = validate_spec(json.loads(args.spec.read_text(encoding='utf-8-sig'))) if hasattr(args, 'spec') else {}
     token = os.environ.get('BIFROST_SETUP_TOKEN', '')
-    if args.action in ('start', 'provision', 'scrape-metrics'):
+    if args.action == 'start' or (args.action in ('provision', 'scrape-metrics') and not all(_admin())):
         require(token, 'Set BIFROST_SETUP_TOKEN')
     if args.action == 'render-config':
         config = render_bifrost_config(spec, args.metadata_url)

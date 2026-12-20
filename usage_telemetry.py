@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import glob
+import http.client
 import json
 import math
 import os
@@ -18,8 +19,10 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+import tempfile
 import time
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -27,6 +30,7 @@ from typing import Any
 from bifrost_bootstrap import parse_prometheus_metrics
 
 DEFAULT_LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local")))
+DEFAULT_TEAMMATES_DB = DEFAULT_LOCALAPPDATA / "hermes" / "plugin-data" / "hermes-teammates" / "data.db"
 
 
 def resolve_data_dir(data_dir: Path | None = None) -> Path:
@@ -742,6 +746,154 @@ def seed_from_codex_rollouts(con: sqlite3.Connection, codex_dir: Path, max_files
                         anchor_cp = cur
         except OSError:
             continue
+
+
+_RUN_FIELDS = """run_id teammate status provider model requested_route requested_effort
+    kanban_outcome created_at completed_at api_calls duration_seconds tokens_input tokens_output
+    tokens_cache_read tokens_cache_write tokens_reasoning tokens_total usage_source usage_issue""".split()
+_CHANNELS = {"in": "input", "out": "output", "cache_read": "cache_read",
+             "cache_write": "cache_write", "reasoning": "reasoning", "total": "total"}
+
+
+def _run_rows(path):
+    # Never select payloads, including when the plugin adds columns.
+    if not path:
+        return None
+    try:
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+            if not columns:
+                return None
+            projection = ", ".join(k if k in columns else f"NULL AS {k}" for k in _RUN_FIELDS)
+            db.row_factory = sqlite3.Row
+            return db.execute(f"SELECT {projection} FROM runs ORDER BY created_at DESC").fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def _route(row):
+    route = str(row["requested_route"] or row["provider"] or "unknown")
+    labels = (route.lower(), str(row["provider"]).lower())
+    for tier in ("local", "free"):
+        if any(label.startswith((tier, "bifrost-" + tier)) for label in labels):
+            return route, tier
+    return route, "paid"
+
+
+def read_teammates_summary(teammates_db: Path | None, *, now: datetime | None = None) -> dict[str, Any]:
+    return _summary_contract(read_teammates_db(teammates_db, now=now))
+
+
+def _summary_contract(summary):
+    totals = summary['totals']
+    totals['tokens_in'] = totals.pop('tokens_input')
+    totals['tokens_out'] = totals.pop('tokens_output')
+    totals.pop('runs')
+    totals.pop('usage_issues')
+    for row in summary['recent']:
+        row.pop('kanban_outcome', None)
+    for row in summary['by_teammate']:
+        for key in ('tokens_input', 'tokens_output', 'tokens_cache_read', 'last_status', 'last_utc'):
+            row.pop(key, None)
+    return {k: summary[k] for k in ('available', 'db_path', 'totals', 'active_runs', 'recent', 'by_model', 'by_teammate')}
+
+
+def read_teammates_db(teammates_db: Path | None, *, now: datetime | None = None) -> dict[str, Any]:
+    return _run_summary(teammates_db, _run_rows(teammates_db), now or utc_now())
+
+
+def _timing(row):
+    start, end = parse_dt(row['created_at']), parse_dt(row['completed_at'])
+    duration = _safe_float(row['duration_seconds'])
+    if not duration or duration < 0:
+        duration = (end - start).total_seconds() if start and end and end > start else None
+    return start, duration
+
+
+def _run_summary(path, rows, now):
+    counts = dict.fromkeys(("running", "succeeded", "failed", "other"), 0)
+    totals = dict(counts, total=0, runs=0, usage_issues=0, **dict.fromkeys(("tokens_" + k for k in _CHANNELS.values()), 0))
+    models, teammates = {}, {}
+    active, recent = [], []
+    for row in rows or ():
+        route, tier = _route(row)
+        provider, model, teammate = (row[k] or "unknown" for k in ("provider", "model", "teammate"))
+        status = row["status"]
+        state = status if status in counts else "other"
+        started, duration = _timing(row)
+        info = dict(run_id=str(row["run_id"] or ""), teammate=teammate, provider=provider, model=model,
+                    route=route, effort=row["requested_effort"], created_utc=iso_utc(started))
+        if state == "running":
+            active.append(dict(info, elapsed_s=max(0.0, (now - started).total_seconds()) if started is not None else None))
+        tokens = {"tokens_" + v: _safe_int(row["tokens_" + v]) for v in _CHANNELS.values()}
+        if len(recent) < 10:
+            recent.append(dict(info, status=status, kanban_outcome=row["kanban_outcome"], outcome=row["kanban_outcome"], duration_s=duration,
+                               tokens_total=tokens["tokens_total"] if row["tokens_total"] is not None else None, usage_source=row["usage_source"],
+                               usage_issue=row["usage_issue"]))
+        totals["total"] += 1
+        totals["runs"] += 1
+        totals["usage_issues"] += bool(row["usage_issue"])
+        totals[state] += 1
+        group = models.setdefault((route, provider, model), dict(counts, route=route, provider=provider,
+            model=model, tier=tier, runs=0, teammates=set(), seconds=0.0, timed=0,
+            tokens_total=0, tokens_in=0, tokens_out=0, tokens_cache_read=0))
+        group["teammates"].add(teammate)
+        person = teammates.setdefault(teammate, dict(teammate=teammate, route=route, model=model,
+            runs=0, running=0, succeeded=0, failed=0, tokens_total=0, seconds=0.0, timed=0,
+            tokens_input=0, tokens_output=0, tokens_cache_read=0, last_status=status, last_utc=info["created_utc"]))
+        for k, value in tokens.items():
+            totals[k] += value
+            if k in group:
+                group[k] += value
+            if k in person:
+                person[k] += value
+        group["tokens_in"] += tokens["tokens_input"]
+        group["tokens_out"] += tokens["tokens_output"]
+        for item in (group, person):
+            item["runs"] += 1
+            if state in item:
+                item[state] += 1
+            if duration is not None:
+                item["timed"] += 1
+                item["seconds"] += duration
+    for groups in (models, teammates):
+        for item in groups.values():
+            n, seconds = item.pop("timed"), item.pop("seconds")
+            item["avg_duration_s"] = seconds / n if n else None
+    for group in models.values():
+        decided = group["succeeded"] + group["failed"]
+        group["success_rate"] = round(100.0 * group["succeeded"] / decided, 1) if decided else None
+        group["teammates"] = sorted(group["teammates"])
+    return dict(available=rows is not None, db_path=str(path) if path else "", totals=totals,
+                active_runs=active, recent=recent, recent_runs=recent,
+                by_role=sorted(teammates.values(), key=lambda g: (-g["runs"], g["teammate"])),
+                by_model=sorted(models.values(), key=lambda g: (-g["running"], -g["runs"], g["route"], g["model"])),
+                by_teammate=sorted(teammates.values(), key=lambda g: (-g["running"], -g["runs"], g["teammate"])))
+
+
+def read_teammates_token_totals(teammates_db: Path | None) -> dict[tuple[str, str], dict[str, int]]:
+    return _agy_totals(_run_rows(teammates_db))
+
+
+def _agy_totals(rows):
+    totals = {}
+    for row in rows or ():
+        if (row["provider"] != "agy-acp" or row["status"] not in ("succeeded", "failed", "completed")
+                or row["usage_source"] != "final" or row["usage_issue"] is not None
+                or _safe_int(row["tokens_total"]) <= 0):
+            continue
+        model = str(row["model"]).lower()
+        if "claude" in model or "gpt" in model:
+            pool = "agy:Claude and GPT models"
+        elif "gemini" in model:
+            pool = "agy:Gemini Models"
+        else:
+            continue
+        acc = totals.setdefault((pool, model_family(model, pool)), {})
+        for channel in _CHANNELS.values():
+            key = channel + "_tokens"
+            acc[key] = acc.get(key, 0) + _safe_int(row["tokens_" + channel])
+    return totals
 
 
 def read_hermes_token_totals(hermes_dbs: list[tuple[str, Path]]) -> dict[tuple[str, str], dict[str, int]]:
@@ -2453,7 +2605,7 @@ def read_freepool_endpoints(
                     "catalog_age_h": catalog_age_h,
                 }
                 if untested and health in ("ready", "catalog_only", "untested") and next_action is None:
-                    next_action = f"Test {len(untested)} untested OpenRouter :free model(s) via .\\FreePool.ps1 qualify openrouter"
+                    next_action = f"Review {len(untested)} untested OpenRouter :free model(s) before routing"
 
         models_out = []
         for pm in sorted(per_model.values(), key=lambda x: (-x["ping_passes"], x["model"])):
@@ -2525,6 +2677,7 @@ def build_model_performance(
     fp_dir: Path,
     calibrations: dict[str, list[dict[str, Any]]],
     eval_jsonl_file: Path | None = None,
+    teammates_db: Path | None = None, *, run_rows=None,
 ) -> list[dict[str, Any]]:
     """Aggregate per-model performance across Paid, FreePool, and Local from all local ledgers."""
     by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2578,6 +2731,27 @@ def build_model_performance(
                 "server_errs": 0,
             },
         )
+
+    if run_rows is None:
+        run_rows = _run_rows(teammates_db)
+    for row in run_rows or ():
+        route, tier = _route(row)
+        s = slot(route, row['model'] or 'unknown')
+        s['tier'] = tier
+        if row['teammate']:
+            s['roles'].add(row['teammate'])
+        total = _safe_int(row['tokens_total'])
+        s['work_tok'] += total
+        s['work_out'] += _safe_int(row['tokens_output'])
+        if row['status'] == 'succeeded':
+            s['work_acc'] += 1
+            s['work_metered_acc'] += int(total > 0)
+            s['work_acc_tok'] += total
+        elif row['status'] == 'failed':
+            s['work_rej' if row['kanban_outcome'] == 'rejected' else 'work_blk'] += 1
+        _, duration = _timing(row)
+        if duration:
+            s['work_ms'].append(duration * 1000)
 
     if history_db.exists():
         try:
@@ -2825,10 +2999,10 @@ def _local_get(url, headers, timeout):
 
 def _swap_snapshot(url, key):
     headers = {"Authorization": "Bearer " + key}
+    deadline = time.monotonic() + 0.8
     with _local_get(url + "/running", headers, 0.8) as response:
         running = json.load(response)["running"]
-    deadline = time.monotonic() + 0.8
-    with _local_get(url + "/api/events", headers, 0.8) as events:
+    with _local_get(url + "/api/events", headers, max(.001, deadline - time.monotonic())) as events:
         while time.monotonic() < deadline:
             line = events.readline(65536)
             if not line:
@@ -2839,18 +3013,27 @@ def _swap_snapshot(url, key):
                     state = event["data"]
                     if isinstance(state, str):
                         state = json.loads(state)
-                    return dict(online=True, running=running, paused=state["paused"], paused_models=state.get("models"))
+                    registered = []
+                    remaining = deadline - time.monotonic()
+                    if not state['paused'] and remaining > 0:
+                        try:
+                            with _local_get(url + '/v1/models', headers, remaining) as models:
+                                registered = [m['id'] for m in json.load(models)['data'] if isinstance(m, dict) and m.get('id')]
+                        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+                            registered = []
+                    return dict(online=True, running=running, paused=state['paused'],
+                                paused_models=state.get('models'), registered_models=registered)
     raise TimeoutError("Missing pause snapshot")
 
 
-def read_llama_swap_status(cfg_entry, live_data=None, *, no_network=False):
+def read_llama_swap_status(cfg_entry, live_data=None, *, no_network=False, configured_models=None):
     if cfg_entry is None and live_data is None:
         return None
     cfg = cfg_entry or {}
     live = live_data or {}
     url = _local_origin(cfg.get("url") or live.get("url"))
     result: dict[str, Any] = dict(id="local-llama-swap", title=cfg.get("title") or live.get("title") or "llama-swap",
-                  url=url, loaded_models=[], status="offline", detail="offline")
+                  url=url, loaded_models=[], registered_models=[], configured_models=configured_models or [], status="offline", detail="offline")
     if live_data is None:
         if no_network:
             return dict(result, status="unchecked", detail="not checked")
@@ -2865,6 +3048,8 @@ def read_llama_swap_status(cfg_entry, live_data=None, *, no_network=False):
             return result  # Never forward server messages or request details.
     if not live.get("online"):
         return result
+    if isinstance(live.get('registered_models'), list):
+        result['registered_models'] = [name for name in live['registered_models'] if isinstance(name, str) and name]
     labels = []
     running = live.get("running") or []
     if not isinstance(running, list):
@@ -2879,16 +3064,24 @@ def read_llama_swap_status(cfg_entry, live_data=None, *, no_network=False):
             continue
         result["loaded_models"].append(name)
         ttl = model.get("ttl") if model.get("ttl") is not None else model.get("ttl_seconds")
-        labels.append(name + (f" (TTL {str(ttl).rstrip('s')}s)" if ttl is not None else ""))
+        seconds = _safe_float(str(ttl).rstrip("s"))
+        labels.append(name + (f" (TTL {seconds:g}s)" if seconds is not None else ""))
     if live.get("paused"):
         paused = live.get("paused_models") or live.get("models") or []
         if isinstance(paused, dict):
             paused = [name for name, locked in paused.items() if locked]
         names = ", ".join(labels or ([name for name in paused if isinstance(name, str)] if isinstance(paused, list) else []))
         return dict(result, status="paused", detail="PAUSED (503 lock active)" + (": " + names if names else ""))
+    count = len(result['registered_models'] or result['configured_models'])
     if labels:
+        if result['registered_models']:
+            return dict(result, status='loaded', detail=f"LOADED: {', '.join(labels)} [{len(labels)}/{count}]")
+        if count:
+            fraction = f"{len(labels)}/{count}"
+            name, _, ttl = labels[0].partition(" (TTL ")
+            labels[0] = f"{name} ({fraction}, TTL {ttl}" if ttl else f"{name} ({fraction})"
         return dict(result, status="loaded", detail="LOADED: " + ", ".join(labels))
-    return dict(result, status="idle", detail="idle (0 loaded)")
+    return dict(result, status="idle", detail=f"idle (0/{count} loaded)" if count else "idle (0 loaded)")
 
 
 _GATEWAY_FIELDS = {"success": "success", "provider_rate_limited_429": "provider_429",
@@ -2937,6 +3130,8 @@ def read_bifrost_gateway(cfg_entry, live_data=None, *, no_network=False):
                 metrics = parse_prometheus_metrics(response.read().decode("utf-8"))
         elif wrapped:
             if not meta["online"]:
+                if meta.get('error') == 'auth_required':
+                    return dict(result, status='auth_required', detail='dashboard login required')
                 return result
             metrics = meta["metrics"]
         else:
@@ -2955,7 +3150,7 @@ def read_bifrost_gateway(cfg_entry, live_data=None, *, no_network=False):
 def read_local_endpoints(
     local_hosts_config: Path | None,
     eval_summary: dict[str, Any],
-    *, no_network: bool = False, llama_swap_live=None, config=None,
+    *, no_network: bool = False, llama_swap_live=None, config=None, configured_models=None,
 ) -> list[dict[str, Any]]:
     cfg = config or load_local_hosts_config(local_hosts_config)
     local_list: list[dict[str, Any]] = []
@@ -3051,7 +3246,8 @@ def read_local_endpoints(
                 "detail": str(wk.get("detail") or "shared worker (passive; never auto-probed)"),
             }
         )
-    swap = read_llama_swap_status(cfg["llama_swap"], llama_swap_live, no_network=no_network)
+    swap = read_llama_swap_status(cfg["llama_swap"], llama_swap_live, no_network=no_network,
+                                  configured_models=configured_models)
     if swap:
         local_list.append(swap)
     return local_list
@@ -3148,6 +3344,116 @@ def build_subscription_rollups(matrix_rows: list[dict[str, Any]]) -> list[dict[s
     return rollups
 
 
+def _virtual_limits(virtual_keys):
+    keys = {}
+    for name, vk in virtual_keys.items():
+        if name not in ("local-only", "free-cloud"):
+            continue
+        limits = keys[name] = {}
+        if type(vk.get("request_max_limit")) is int:
+            limits["request_max_limit"] = vk["request_max_limit"]
+        if re.fullmatch(r"(?:\d+[smhd])+", str(vk.get("request_reset_duration"))):
+            limits["request_reset_duration"] = vk["request_reset_duration"]
+    return keys
+
+
+def read_bifrost_spec_summary(spec_path: Path | None) -> dict[str, Any] | None:
+    if not spec_path or spec_path.suffix.lower() != ".json":
+        return None
+    try:
+        spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+        local, free, ids = [], [], set()
+        for name, item in spec["providers"].items():
+            if item.get("tier") == "local":
+                local.append(name)
+            elif item.get("tier") in ("free-cloud", "free"):
+                free.append(name)
+                source = (item.get("api_key_source") or {}).get("freepool_dpapi")
+                if isinstance(source, str) and re.fullmatch("[a-z0-9-]+", source):
+                    ids.add(source)
+        return dict(local_providers=local, free_providers=free, freepool_ids=sorted(ids),
+                    virtual_keys=_virtual_limits(spec.get("virtual_keys", {})))
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
+def read_llama_swap_models(config_path: Path | None) -> list[str]:
+    if not config_path:
+        return []
+    models = []
+    inside = False
+    try:
+        with config_path.open(encoding="utf-8-sig") as stream:
+            for line in stream:
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                if not line[0].isspace():
+                    if inside:
+                        break
+                    inside = bool(re.fullmatch(r"models:\s*(?:#.*)?", line.rstrip()))
+                elif inside and (match := re.match(r"^  ([A-Za-z0-9._-]+):\s*(?:#.*)?$", line)):
+                    models.append(match[1])
+    except (OSError, UnicodeError):
+        return []
+    return models
+
+
+def build_bridge_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
+    # Project only operational fields. CLI errors can contain arbitrary stderr.
+    paid = {}
+    for entry in snap.get("paid", []):
+        binding = (entry.get("coupling") or {}).get("binding")
+        buckets = {b["window"]: {k: b.get(k) for k in ("remaining_pct", "effective_pct", "reset_utc")}
+                   for b in entry.get("buckets", []) if not b.get("stale")}
+        paid[entry["pool"]] = dict(provider=entry.get("provider"), title=entry.get("title"),
+            source=entry.get("source"), binding=binding if binding in ("5h", "weekly", "monthly", "exhausted") else None,
+            buckets=buckets, retry_after_utc=entry.get("retry_after_utc"), error="poll_failed" if entry.get("error") else None)
+    gw = snap.get("gateway") or {}
+    routes = gw.get("configured_routes")
+    if routes is not None:
+        routes = dict(local_providers=routes.get("local_providers", []), free_providers=routes.get("free_providers", []),
+                      freepool_ids=routes.get("freepool_ids", []), virtual_keys=_virtual_limits(routes.get("virtual_keys", {})))
+    swap = next((s for s in snap.get("local", []) if s.get("id") == "local-llama-swap"), {})
+    team = snap.get("teammates") or {}
+    totals = team.get("totals", {})
+    status = swap.get("status", "unconfigured")
+    return dict(schema_version=1, observed_utc=snap["observed_utc"], paid=paid,
+        gateway=dict(status=gw.get("status", "unconfigured"), url=_local_origin(gw.get("url")),
+                     totals={k: _safe_int(v) for k, v in gw.get("totals", {}).items()
+                             if k in _GATEWAY_FIELDS or k in ("keys_up", "providers_count")},
+                     configured_routes=routes),
+        local=dict(llama_swap=dict(status=status, url=_local_origin(swap.get("url")), paused=status == "paused",
+            loaded_models=swap.get("loaded_models", []), configured_models=swap.get("configured_models", []),
+            detail=swap.get("detail", "unconfigured"))),
+        teammates=dict(available=team.get("available", False), **{k: totals.get(k, 0)
+                       for k in ("running", "total", "succeeded", "failed")}))
+
+
+def write_latest_snapshot(path: Path, snapshot: dict[str, Any]) -> None:
+    payload = json.dumps(build_bridge_snapshot(snapshot), separators=(",", ":"), allow_nan=False).encode()
+    if len(payload) >= 65536:
+        raise ValueError("Bridge snapshot exceeds size limit")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix('.json.tmp')
+    try:
+        tmp = tmp_path.open('xb')
+    except FileExistsError:
+        # Another poll may still own the conventional staging file.
+        tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.stem + '.', suffix='.tmp', delete=False)
+        tmp_path = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(payload)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _publish_snapshot(data_dir: Path, snap: dict[str, Any]) -> None:
+    write_latest_snapshot(data_dir / "latest-snapshot.json", snap)
+
+
 # ---------------------------------------------------------------------------
 # Main orchestrator
 # ---------------------------------------------------------------------------
@@ -3171,6 +3477,8 @@ def collect_snapshot(
     rate_since_utc: str | None = None,
     llama_swap_live: dict[str, Any] | None = None,
     bifrost_live: dict[str, Any] | None = None,
+    teammates_db: Path | None = None,
+    write_latest_snapshot: bool | None = None,
 ) -> dict[str, Any]:
     now = utc_now()
     con = open_db(db_path)
@@ -3294,6 +3602,11 @@ def collect_snapshot(
 
         # 3. Record snapshots + live coupling + live Hermes token auto-pairing
         hermes_totals = read_hermes_token_totals(hermes_dbs if hermes_dbs is not None else DEFAULT_HERMES_DBS)
+        if teammates_db is None:
+            teammates_db = Path(os.getenv("PROVIDER_ROUTER_TEAMMATES_DB") or DEFAULT_TEAMMATES_DB)
+        runs = _run_rows(teammates_db)
+        teammates_summary = _run_summary(teammates_db, runs, now)
+        hermes_totals.update(_agy_totals(runs))  # disjoint pools: only agy-acp
         if not no_network:
             record_live_observations(con, paid_pools, hermes_totals, now)
         con.commit()
@@ -3335,9 +3648,15 @@ def collect_snapshot(
         )
         config = load_local_hosts_config(local_hosts_config)
         local_hw = read_local_endpoints(local_hosts_config, eval_summary, no_network=no_network,
-                                        llama_swap_live=llama_swap_live, config=config)
+                                        llama_swap_live=llama_swap_live, config=config,
+                                        configured_models=read_llama_swap_models(data_dir / "llama-swap/config.yaml"))
         gateway = read_bifrost_gateway(config["bifrost"], bifrost_live, no_network=no_network)
-        model_perf = build_model_performance(history_db, freepool_dir, calibrations, eval_jsonl_file=eval_jsonl_file)
+        routes = read_bifrost_spec_summary(data_dir / "bifrost/spec.json")
+        if gateway is not None:
+            gateway["configured_routes"] = routes
+        for entry in freepool:
+            entry["bifrost_wired"] = entry["id"] in (routes or {}).get("freepool_ids", [])
+        model_perf = build_model_performance(history_db, freepool_dir, calibrations, eval_jsonl_file=eval_jsonl_file, run_rows=runs)
 
         # Build flat calibration matrix rows (all normalized to weekly capacity!) + per-bill subscription rollups
         matrix_rows = []
@@ -3409,7 +3728,9 @@ def collect_snapshot(
 
         sub_rollups = build_subscription_rollups(matrix_rows)
 
-        return {
+        snap = {
+            "schema_version": 1,
+            "teammates": teammates_summary,
             "observed_utc": iso_utc(now),
             "db_path": str(db_path),
             "paid": paid_pools,
@@ -3421,6 +3742,9 @@ def collect_snapshot(
             "model_performance": model_perf,
             "eval_totals": eval_summary["totals"],
         }
+        if write_latest_snapshot is True or (write_latest_snapshot is None and not no_network):
+            _publish_snapshot(data_dir, snap)
+        return snap
     finally:
         con.close()
 
@@ -3429,6 +3753,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data-dir", type=Path)
     ap.add_argument("--db", type=Path)
+    ap.add_argument("--teammates-db", type=Path, default=os.environ.get("PROVIDER_ROUTER_TEAMMATES_DB") or DEFAULT_TEAMMATES_DB)
+    ap.add_argument("--write-latest", "--write-latest-snapshot", dest="write_latest_snapshot",
+                    action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--freepool-dir", type=Path)
     ap.add_argument("--history-db", type=Path)
     ap.add_argument("--local-hosts-config", type=Path)
@@ -3470,6 +3797,7 @@ def main() -> int:
         hosts = Path(os.environ["PROVIDER_ROUTER_LOCAL_HOSTS_CONFIG"])
     snap = collect_snapshot(
         data_dir=data_dir,
+        teammates_db=args.teammates_db, write_latest_snapshot=args.write_latest_snapshot,
         db_path=args.db or data_dir / "usage-watch.sqlite3",
         history_db=args.history_db or data_dir / "history.sqlite3",
         freepool_dir=args.freepool_dir or data_dir / "FreePool",
