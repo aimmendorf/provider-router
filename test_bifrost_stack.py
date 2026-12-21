@@ -57,6 +57,31 @@ class StackTests(unittest.TestCase):
             with patch.dict(obj, changes), self.assertRaises(ValueError):
                 bf.validate_spec(self.spec)
 
+    def test_path_overrides(self):
+        field = 'request_path_overrides'
+        self.local[field] = {'responses': '/api/responses', 'responses_stream': '/v2/responses',
+                             'list_models': '/models'}
+        bf.validate_spec(self.spec)
+        for bad in ({}, [], {'unknown': '/ok'}, *({'chat_completion': v} for v in
+                    ('../x', '/a/../x', '/a//b', '//host', 'http://host', '/a?q', '/a#b', '', 1))):
+            with self.subTest(paths=bad), patch.dict(self.local, {field: bad}), self.assertRaises(ValueError):
+                bf.validate_spec(self.spec)
+
+    def test_keyless_spec(self):
+        ovh = self.providers['ovh-free']
+        self.local.pop('api_key_env')
+        self.local['is_key_less'] = True
+        with self.assertRaises(ValueError):
+            bf.validate_spec(self.spec)
+        self.local.update(is_key_less=False, api_key_env='MAIN_SWAP_KEY')
+        bf.validate_spec(self.spec)
+        for provider, changes in [(self.local, dict(freepool_id='local')), (ovh, dict(freepool_id='bad/id')),
+                                  (ovh, dict(freepool_id=1)), (ovh, dict(is_key_less=1)),
+                                  (ovh, dict(is_key_less=False)), (ovh, dict(api_key_env='KEY')),
+                                  (ovh, dict(api_key_source={'freepool_dpapi': 'ovh'}))]:
+            with self.subTest(changes=changes), patch.dict(provider, changes), self.assertRaises(ValueError):
+                bf.validate_spec(self.spec)
+
     def test_render(self):
         url = 'http://127.0.0.1:9123'
         config = bf.render_bifrost_config(self.spec, url)
@@ -156,6 +181,8 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
                 if path.startswith(vk):
                     if payload:
                         name = payload['name']
+                        for config in payload['provider_configs']:
+                            config['allow_all_keys'] = config['key_ids'] == ['*']
                         virtual[name] = dict(payload, id=name, value='generated-secret')
                         path = vk + '/' + name
                     reply = (dict(virtual_keys=list(virtual.values()) or None) if path == vk else
@@ -179,7 +206,9 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
 
             do_POST = do_PUT = do_GET
 
-        env = {'BIFROST_DPAPI_' + n: 'provider-secret' for n in self.providers}
+        keyless = {'ovh-free', 'kilo-free'}
+        keyed = set(self.providers) - keyless
+        env = {'BIFROST_DPAPI_' + n: 'provider-secret' for n in keyed}
         env['MAIN_SWAP_KEY'] = 'local-secret'
         log = io.StringIO()
         with HTTPServer(('127.0.0.1', 0), Management) as server:
@@ -190,19 +219,28 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
                     calls.clear()
                     with redirect_stdout(log), redirect_stderr(log):
                         result = bf.provision(f'http://127.0.0.1:{server.server_port}', 'setup-secret', self.spec, env)
-                    self.assertEqual([v for v, _ in calls if v != 'GET'], [verb] * (2 * len(self.providers) + len(self.spec['virtual_keys'])))
+                    self.assertEqual([v for v, _ in calls if v != 'GET'], [verb] * (len(self.providers) + len(keyed) + len(virtual)))
                     self.assertTrue(all(t == 'setup-secret' for _, t in calls))
                     self.assertNotIn('secret', str(result) + log.getvalue())
+                    self.assertEqual(set(keys), keyed)
+                keys['ovh-free'] = dict(name='ovh-free', id='stray')
+                with self.assertRaisesRegex(ValueError, 'Unexpected key'):
+                    bf.provision(f'http://127.0.0.1:{server.server_port}', 'setup-secret', self.spec, env)
             finally:
                 server.shutdown()
                 thread.join()
-        self.assertEqual(set(keys), set(self.providers))
+        for name in keyless:
+            self.assertIs(providers[name]['custom_provider_config']['is_key_less'], True)
+        for name in ('google-free', 'zai-free', 'kilo-free'):
+            self.assertEqual(providers[name]['custom_provider_config']['request_path_overrides'],
+                             self.providers[name]['request_path_overrides'])
         for name, cfg in self.spec['virtual_keys'].items():
             rows = virtual[name]['provider_configs']
             self.assertEqual([c['provider'] for c in rows], cfg['allowed_providers'])
             for row in rows:
+                self.assertEqual(row['key_ids'], [] if row['provider'] in keyless else ['*'])
                 self.assertEqual(row['allowed_models'], self.providers[row['provider']]['allowed_models'])
-        self.assertEqual(virtual['free-cloud']['rate_limit'], dict(request_max_limit=10, request_reset_duration='1h'))
+        self.assertEqual(virtual['free-cloud']['rate_limit'], dict(request_max_limit=100, request_reset_duration='1h'))
 
     def test_ascii(self):
         SCRIPT.read_bytes().decode('ascii')

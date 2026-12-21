@@ -1,8 +1,8 @@
 """Bootstrap a dedicated Bifrost transports/v2.9.2 app directory.
 
 OpenAI appends /v1/chat/completions verbatim: preserve /api for OpenRouter,
-/openai for Groq, no prefix for NVIDIA. /v1beta/openai gets an extra /v1;
-Google needs an adapter. Recheck free eligibility before enabling providers.
+/openai for Groq, no prefix for NVIDIA. Use explicit overrides
+for nonstandard paths. Recheck free eligibility before enabling providers.
 Never send a cross-tier fallback. Both non-chat routes need upstream Responses.
 """
 import argparse
@@ -79,7 +79,8 @@ def validate_spec(spec: dict):
         require(re.fullmatch('[a-z][a-z0-9-]*', name) and p['base_provider_type'] == 'openai'
                 and net['max_retries'] == 0 and set(net) == {'base_url', 'max_retries'}
                 and set(p) <= {'tier', 'base_provider_type', 'network_config', 'supports_responses',
-                               'allowed_models', 'api_key_env', 'api_key_source'}, 'Invalid provider')
+                               'allowed_models', 'api_key_env', 'api_key_source', 'is_key_less',
+                               'request_path_overrides', 'freepool_id'}, 'Invalid provider')
         local = p['tier'] == 'local'
         require(p['tier'] in TIERS.values() and (u.hostname in LOOPBACK) ==
                 (local or spec.get('loopback_fixtures') is True), 'Invalid tier endpoint')
@@ -89,6 +90,21 @@ def validate_spec(spec: dict):
         models = p['allowed_models']
         require(isinstance(models, list) and models and all(isinstance(m, str) and m.strip()
                 and (local or not re.search(r'[?*]', m)) for m in models), 'Explicit models required')
+        if 'request_path_overrides' in p:
+            paths = p['request_path_overrides']
+            require(isinstance(paths, dict) and paths and set(paths) <= {
+                'chat_completion', 'chat_completion_stream', 'responses', 'responses_stream', 'list_models'
+            } and all(isinstance(path, str) and re.fullmatch(r'/[A-Za-z0-9._/-]+', path)
+                      and '..' not in path and '//' not in path for path in paths.values()),
+                    'Invalid request path overrides')
+        if 'freepool_id' in p:
+            require(not local and isinstance(p['freepool_id'], str) and
+                    re.fullmatch('[a-z0-9-]+', p['freepool_id']), 'Invalid FreePool ID')
+        require(type(p.get('is_key_less', False)) is bool, 'Invalid keyless flag')
+        if p.get('is_key_less'):
+            require(not local and 'api_key_env' not in p and 'api_key_source' not in p,
+                    'Keyless requires free-cloud without credentials')
+            continue
         src = source(p)
         if isinstance(src, dict) and 'env' in src:
             require(not str(src['env']).upper().startswith('BIFROST_'), 'Reserved credential source')
@@ -179,6 +195,8 @@ def provision(base_url, setup_token, spec, env_keys, *, emit_keys=False):
     providers = spec['providers']
     credentials = {}
     for name, p in providers.items():
+        if p.get('is_key_less'):
+            continue
         credentials[name] = env_keys.get(source(p).get('env', 'BIFROST_DPAPI_' + name))
         require(credentials[name] and credentials[name] != setup_token, 'Invalid provider credential: ' + name)
     existing = {p['name']: p for p in api('/api/providers')['providers']}
@@ -195,13 +213,31 @@ def provision(base_url, setup_token, spec, env_keys, *, emit_keys=False):
         if name in existing:
             require(existing[name]['network_config']['base_url'].rstrip('/') == net['base_url'],
                     'Refusing endpoint reassignment; use a new provider name')
-        payload = dict(provider=name, network_config=net, custom_provider_config=dict(base_provider_type='openai'),
+        keyless = p.get('is_key_less', False)
+        if keyless and name in existing:
+            require(api(path + '/keys')['keys'] in (None, []), 'Unexpected key on keyless provider')
+        custom: dict = dict(base_provider_type='openai')
+        if keyless:
+            custom['is_key_less'] = True
+        if 'request_path_overrides' in p:
+            custom['request_path_overrides'] = dict(p['request_path_overrides'])
+        payload = dict(provider=name, network_config=net, custom_provider_config=custom,
                        concurrency_and_buffer_size=dict(concurrency=8, buffer_size=64))
         upsert('/api/providers', payload, name if name in existing else None)
-        require(api(path)['network_config']['base_url'] == net['base_url'], 'Provider readback failed')
+        saved_provider = api(path)
+        actual_custom = saved_provider.get('custom_provider_config') or {}
+        require(saved_provider['network_config']['base_url'] == net['base_url']
+                and actual_custom.get('base_provider_type') == 'openai'
+                and actual_custom.get('is_key_less', False) is keyless
+                and (actual_custom.get('request_path_overrides') or {}) == p.get('request_path_overrides', {}),
+                'Provider readback failed')
         # v2.9.2 ignores inline keys on create and rejects them on update.
         path += '/keys'
-        rows = api(path).get('keys') or []
+        rows = api(path)['keys']
+        if keyless:
+            require(rows in (None, []), 'Unexpected key on keyless provider')
+            continue
+        rows = rows or []
         require(not rows or len(rows) == 1 and rows[0]['name'] == name, 'Unmanaged provider keys')
         upsert(path, dict(name=name, value=credentials[name], models=p['allowed_models'], weight=1,
                           enabled=True), rows[0]['id'] if rows else None)
@@ -212,7 +248,8 @@ def provision(base_url, setup_token, spec, env_keys, *, emit_keys=False):
 
     result = {}
     for name, vk in spec['virtual_keys'].items():
-        configs = [dict(provider=n, weight=1, allowed_models=providers[n]['allowed_models'], key_ids=['*'])
+        configs = [dict(provider=n, weight=1, allowed_models=providers[n]['allowed_models'],
+                        key_ids=[] if providers[n].get('is_key_less') else ['*'])
                    for n in vk['allowed_providers']]
         payload: dict = dict(name=name, provider_configs=configs, allow_all_providers=False, is_active=True)
         if name == 'free-cloud':
@@ -221,6 +258,10 @@ def provision(base_url, setup_token, spec, env_keys, *, emit_keys=False):
         actual = api(vk_path + '/' + saved['id'])['virtual_key']
         require(not actual.get('allow_all_providers') and rules(actual['provider_configs']) == rules(configs),
                 'Virtual key scope mismatch')
+        for config in actual['provider_configs']:
+            if providers[config['provider']].get('is_key_less'):
+                require(config.get('allow_all_keys') is False and not config.get('key_ids'),
+                        'Keyless virtual key scope mismatch')
         for k, v in payload.get('rate_limit', {}).items():
             require(actual['rate_limit'][k] == v, 'Rate cap mismatch')
         result[name] = (saved.get('value') or actual.get('value')) if emit_keys else '***'

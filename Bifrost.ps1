@@ -176,6 +176,7 @@ try {
             Use-GatewayAuth
             $config = Get-Content -LiteralPath $Spec -Raw | ConvertFrom-Json
             foreach ($item in $config.providers.PSObject.Properties) {
+                if ($item.Value.PSObject.Properties['is_key_less'] -and $item.Value.is_key_less) { continue }
                 if ($item.Value.PSObject.Properties['api_key_source']) {
                     $source = $item.Value.api_key_source
                     if ($source.PSObject.Properties['freepool_dpapi']) {

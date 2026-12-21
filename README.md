@@ -117,7 +117,13 @@ Use separate `local-only` and `free-cloud` Virtual Keys, stored with DPAPI.
 Never configure fallback across tiers or use the setup token as a client key.
 Use a bare origin without `/v1` for llama-swap. Preserve required provider
 prefixes such as `/api` for OpenRouter and `/openai` for Groq: Bifrost appends
-`/v1/chat/completions`. Both `/v1/responses` and `/anthropic/v1/messages`
+`/v1/chat/completions` by default. The nine-provider free-cloud example caps
+requests at 100/hour. Google, Z.AI and Kilo use native `request_path_overrides`
+for chat and streaming. OVH and Kilo use `is_key_less`: no stored provider
+keys and no upstream Authorization header. Verify free eligibility before use;
+the request cap is not a billing guarantee.
+
+Both `/v1/responses` and `/anthropic/v1/messages`
 require upstream Responses support; send `anthropic-version: 2023-06-01`
 for the latter.
 

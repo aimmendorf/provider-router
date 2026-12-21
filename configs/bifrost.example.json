@@ -29,7 +29,14 @@
         "max_retries": 0
       },
       "allowed_models": [
-        "openrouter/free"
+        "openrouter/free",
+        "google/gemma-4-26b-a4b-it:free",
+        "google/gemma-4-31b-it:free",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3.5-lightning:free",
+        "prime-intellect/intellect-4:free",
+        "recursive/flint-v1.1:free",
+        "z-ai/glm-5.3:free"
       ],
       "api_key_source": {
         "freepool_dpapi": "openrouter"
@@ -43,7 +50,9 @@
         "max_retries": 0
       },
       "allowed_models": [
-        "openai/gpt-oss-20b"
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b"
       ],
       "api_key_source": {
         "freepool_dpapi": "groq"
@@ -57,10 +66,129 @@
         "max_retries": 0
       },
       "allowed_models": [
-        "nvidia/nemotron-3.5-lightning-30b-a3b"
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "moonshotai/kimi-k3.1-pro",
+        "z-ai/glm-5.3-flash",
+        "minimaxai/minimax-m3.1-flash",
+        "mistralai/mistral-large-4-1t-a52b"
       ],
       "api_key_source": {
         "freepool_dpapi": "nvidia"
+      }
+    },
+    "google-free": {
+      "tier": "free-cloud",
+      "base_provider_type": "openai",
+      "network_config": {
+        "base_url": "https://generativelanguage.googleapis.com",
+        "max_retries": 0
+      },
+      "allowed_models": [
+        "gemini-4-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite"
+      ],
+      "api_key_source": {
+        "freepool_dpapi": "google"
+      },
+      "request_path_overrides": {
+        "chat_completion": "/v1beta/openai/chat/completions",
+        "chat_completion_stream": "/v1beta/openai/chat/completions"
+      }
+    },
+    "cohere-free": {
+      "tier": "free-cloud",
+      "base_provider_type": "openai",
+      "network_config": {
+        "base_url": "https://api.cohere.com/compatibility",
+        "max_retries": 0
+      },
+      "allowed_models": [
+        "command-a-plus-05-2026",
+        "command-a-03-2025",
+        "command-a-reasoning-08-2025",
+        "north-mini-code-1.0",
+        "c4ai-aya-expanse-32b"
+      ],
+      "api_key_source": {
+        "freepool_dpapi": "cohere"
+      }
+    },
+    "aihubmix-free": {
+      "tier": "free-cloud",
+      "base_provider_type": "openai",
+      "network_config": {
+        "base_url": "https://aihubmix.com",
+        "max_retries": 0
+      },
+      "allowed_models": [
+        "coding-glm-5.3-free",
+        "glm-5.3-free",
+        "xiaomi-mimo-v2.6-pro-free",
+        "nemotron-3-ultra-550b-a55b-free",
+        "gemma-4-31b-it-free",
+        "north-mini-code-free"
+      ],
+      "api_key_source": {
+        "freepool_dpapi": "aihubmix"
+      }
+    },
+    "zai-free": {
+      "tier": "free-cloud",
+      "base_provider_type": "openai",
+      "network_config": {
+        "base_url": "https://api.z.ai",
+        "max_retries": 0
+      },
+      "allowed_models": [
+        "glm-4.7-flash",
+        "glm-4.5-flash"
+      ],
+      "api_key_source": {
+        "freepool_dpapi": "zai"
+      },
+      "request_path_overrides": {
+        "chat_completion": "/api/paas/v4/chat/completions",
+        "chat_completion_stream": "/api/paas/v4/chat/completions"
+      }
+    },
+    "ovh-free": {
+      "tier": "free-cloud",
+      "base_provider_type": "openai",
+      "network_config": {
+        "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net",
+        "max_retries": 0
+      },
+      "allowed_models": [
+        "Qwen3.5-397B-A17B",
+        "DeepSeek-V4.1-Flash-1017",
+        "gpt-oss-120b",
+        "gemma-4-26b-a4b",
+        "Qwen3.8-27B"
+      ],
+      "is_key_less": true,
+      "freepool_id": "ovh"
+    },
+    "kilo-free": {
+      "tier": "free-cloud",
+      "base_provider_type": "openai",
+      "network_config": {
+        "base_url": "https://api.kilo.ai",
+        "max_retries": 0
+      },
+      "allowed_models": [
+        "kilo-auto/free",
+        "prime-intellect/intellect-4:free",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "recursive/flint-v1.1:free"
+      ],
+      "is_key_less": true,
+      "freepool_id": "kilo",
+      "request_path_overrides": {
+        "chat_completion": "/api/gateway/chat/completions",
+        "chat_completion_stream": "/api/gateway/chat/completions"
       }
     }
   },
@@ -76,14 +204,57 @@
       "allowed_providers": [
         "openrouter-free",
         "groq-free",
-        "nvidia-free"
+        "nvidia-free",
+        "google-free",
+        "cohere-free",
+        "aihubmix-free",
+        "zai-free",
+        "ovh-free",
+        "kilo-free"
       ],
       "allowed_models": [
-        "openrouter/free",
+        "DeepSeek-V4.1-Flash-1017",
+        "Qwen3.5-397B-A17B",
+        "Qwen3.8-27B",
+        "c4ai-aya-expanse-32b",
+        "coding-glm-5.3-free",
+        "command-a-03-2025",
+        "command-a-plus-05-2026",
+        "command-a-reasoning-08-2025",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-helium",
+        "gemini-4-hydrogen",
+        "gemma-4-26b-a4b",
+        "gemma-4-31b-it-free",
+        "glm-4.5-flash",
+        "glm-4.7-flash",
+        "glm-5.3-free",
+        "google/gemma-4-26b-a4b-it:free",
+        "google/gemma-4-31b-it:free",
+        "gpt-oss-120b",
+        "kilo-auto/free",
+        "minimaxai/minimax-m3.1-flash",
+        "mistralai/mistral-large-4-1t-a52b",
+        "moonshotai/kimi-k3.1-pro",
+        "nemotron-3-ultra-550b-a55b-free",
+        "north-mini-code-1.0",
+        "north-mini-code-free",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nvidia/nemotron-3.5-lightning:free",
+        "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
-        "nvidia/nemotron-3.5-lightning-30b-a3b"
+        "openrouter/free",
+        "prime-intellect/intellect-4:free",
+        "qwen/qwen3.8-27b",
+        "recursive/flint-v1.1:free",
+        "xiaomi-mimo-v2.6-pro-free",
+        "z-ai/glm-5.3-flash",
+        "z-ai/glm-5.3:free"
       ],
-      "request_max_limit": 10,
+      "request_max_limit": 100,
       "request_reset_duration": "1h"
     }
   }

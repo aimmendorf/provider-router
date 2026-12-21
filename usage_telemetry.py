@@ -3369,8 +3369,9 @@ def read_bifrost_spec_summary(spec_path: Path | None) -> dict[str, Any] | None:
             elif item.get("tier") in ("free-cloud", "free"):
                 free.append(name)
                 source = (item.get("api_key_source") or {}).get("freepool_dpapi")
-                if isinstance(source, str) and re.fullmatch("[a-z0-9-]+", source):
-                    ids.add(source)
+                for pool_id in (source, item.get("freepool_id")):
+                    if isinstance(pool_id, str) and re.fullmatch("[a-z0-9-]+", pool_id):
+                        ids.add(pool_id)
         return dict(local_providers=local, free_providers=free, freepool_ids=sorted(ids),
                     virtual_keys=_virtual_limits(spec.get("virtual_keys", {})))
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
