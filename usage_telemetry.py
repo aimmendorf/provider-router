@@ -2672,12 +2672,34 @@ def read_freepool_endpoints(
     return entries
 
 
+def _scorecard_badges(path: Path) -> dict[tuple[str, str], tuple[str, float]]:
+    try:
+        card = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    badges = {}
+    if not isinstance(card, dict):
+        return badges
+    for route, entry in card.items():
+        if not isinstance(entry, dict):
+            continue
+        provider, _, model = route.partition("/")
+        provider, model = entry.get("provider", provider), entry.get("model", model)
+        grade, cap = entry.get("tier"), entry.get("capability_pct")
+        if (not isinstance(provider, str) or not isinstance(model, str) or not model
+                or grade not in ("S", "A", "B", "C", "Drop") or type(cap) not in (int, float) or not 0 <= cap <= 100):
+            continue
+        pool = "local-main" if provider == "local-llama-swap" else provider.removesuffix("-free")
+        badges[pool, model] = (grade, float(cap))
+    return badges
+
+
 def build_model_performance(
     history_db: Path,
     fp_dir: Path,
     calibrations: dict[str, list[dict[str, Any]]],
     eval_jsonl_file: Path | None = None,
-    teammates_db: Path | None = None, *, run_rows=None,
+    teammates_db: Path | None = None, *, run_rows=None, scorecard_file: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate per-model performance across Paid, FreePool, and Local from all local ledgers."""
     by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2846,7 +2868,7 @@ def build_model_performance(
         m = act or req
         if not prov or not m or prov in _REMOVED_PAYG_PROVIDERS:
             continue
-        if prov not in FREEPOOL_META and (prov, m) not in by_key and (prov, req) not in by_key:
+        if prov != "local-main" and prov not in FREEPOOL_META and (prov, m) not in by_key and (prov, req) not in by_key:
             continue
         outc = str(g.get("outcome") or "")
         ms_f = _safe_float(g.get("ms") if g.get("ms") is not None else g.get("elapsed_ms"))
@@ -2874,8 +2896,11 @@ def build_model_performance(
         for it in items:
             cal_lookup[(pool, it["model"])] = it["windows"]
 
+    data_dir = eval_jsonl_file.parent if eval_jsonl_file else history_db.parent
+    badges = _scorecard_badges(scorecard_file or data_dir / "evals/scorecard.json")
     out_rows: list[dict[str, Any]] = []
     for s in by_key.values():
+        grade, cap = badges.get((s["provider"], s["model"]), (None, None))
         graded = s["work_acc"] + s["work_part"] + s["work_rej"]
         acc_rate = round((s["work_acc"] / graded) * 100.0, 1) if graded > 0 else None
         all_ms = s["work_ms"] + s["quiz_ms"] + s["ping_ms"]
@@ -2901,6 +2926,8 @@ def build_model_performance(
                 "model": s["model"],
                 "tier": s["tier"],
                 "pool": s["pool"],
+                "eval_tier": grade,
+                "eval_cap_pct": cap,
                 "roles": sorted(s["roles"]),
                 "work": {
                     "accepted": s["work_acc"],
@@ -3372,8 +3399,18 @@ def read_bifrost_spec_summary(spec_path: Path | None) -> dict[str, Any] | None:
                 for pool_id in (source, item.get("freepool_id")):
                     if isinstance(pool_id, str) and re.fullmatch("[a-z0-9-]+", pool_id):
                         ids.add(pool_id)
-        return dict(local_providers=local, free_providers=free, freepool_ids=sorted(ids),
-                    virtual_keys=_virtual_limits(spec.get("virtual_keys", {})))
+        summary = dict(local_providers=local, free_providers=free, freepool_ids=sorted(ids),
+                       virtual_keys=_virtual_limits(spec.get("virtual_keys", {})))
+        if "routing_aliases" in spec:
+            allowed = {p + "/" + m for p in free for m in spec["providers"][p].get("allowed_models", [])}
+            aliases = {}
+            for name, rule in sorted(spec["routing_aliases"].items(), key=lambda pair: (pair[1]["priority"], pair[0])):
+                chain = [rule["primary"], *rule.get("fallbacks", [])]
+                if (rule.get("virtual_key") == "free-cloud" and re.fullmatch("free-[a-z0-9-]{0,59}", name)
+                        and all(route in allowed for route in chain)):
+                    aliases[name] = chain
+            summary["free_aliases"] = aliases
+        return summary
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         return None
 
@@ -3414,6 +3451,8 @@ def build_bridge_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
     if routes is not None:
         routes = dict(local_providers=routes.get("local_providers", []), free_providers=routes.get("free_providers", []),
                       freepool_ids=routes.get("freepool_ids", []), virtual_keys=_virtual_limits(routes.get("virtual_keys", {})))
+        if "free_aliases" in gw["configured_routes"]:
+            routes["free_aliases"] = gw["configured_routes"]["free_aliases"]
     swap = next((s for s in snap.get("local", []) if s.get("id") == "local-llama-swap"), {})
     team = snap.get("teammates") or {}
     totals = team.get("totals", {})
@@ -3480,6 +3519,7 @@ def collect_snapshot(
     bifrost_live: dict[str, Any] | None = None,
     teammates_db: Path | None = None,
     write_latest_snapshot: bool | None = None,
+    scorecard_file: Path | None = None,
 ) -> dict[str, Any]:
     now = utc_now()
     con = open_db(db_path)
@@ -3657,7 +3697,8 @@ def collect_snapshot(
             gateway["configured_routes"] = routes
         for entry in freepool:
             entry["bifrost_wired"] = entry["id"] in (routes or {}).get("freepool_ids", [])
-        model_perf = build_model_performance(history_db, freepool_dir, calibrations, eval_jsonl_file=eval_jsonl_file, run_rows=runs)
+        model_perf = build_model_performance(history_db, freepool_dir, calibrations, eval_jsonl_file=eval_jsonl_file,
+                                             run_rows=runs, scorecard_file=scorecard_file or data_dir / "evals/scorecard.json")
 
         # Build flat calibration matrix rows (all normalized to weekly capacity!) + per-bill subscription rollups
         matrix_rows = []

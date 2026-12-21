@@ -18,7 +18,9 @@ def endpoint(url):
 
 def call_api(prompt, options, context):
     cfg = options.get('config', options)
-    provider, _, model = cfg['model'].partition('/')
+    provider, sep, model = cfg['model'].partition('/')
+    if not sep:
+        provider, model = 'alias', cfg['model']
     meta = dict(provider=provider, requested_model=model, served_model=None, substituted=False,
                 http_status=None, finish_reason=None, reasoning_tokens=0, error_kind=None)
     usage = dict(total=0, prompt=0, completion=0)
@@ -45,7 +47,10 @@ def call_api(prompt, options, context):
         else:
             data = json.loads(response.read(4_000_000))
             choice = data['choices'][0]
-            served = data.get('model')
+            routing = (data.get('extra_fields') or {}).get('routing_info') or {}
+            if isinstance(routing.get('provider'), str):
+                meta['served_provider'] = routing['provider']
+            served = routing.get('model') or data.get('model')
             content = choice['message'].get('content') or ''
             finish = choice.get('finish_reason')
             if any(not isinstance(v, str) for v in (content, served or '', finish or '')):
@@ -55,7 +60,7 @@ def call_api(prompt, options, context):
             usage['completion'] = int(tokens.get('completion_tokens') or 0)
             usage['total'] = int(tokens.get('total_tokens') or sum(usage.values()))
             details = tokens.get('completion_tokens_details') or {}
-            meta.update(served_model=served, substituted=bool(served and served not in (model, cfg['model'])),
+            meta.update(served_model=served, substituted=bool(provider != 'alias' and served and served not in (model, cfg['model'])),
                         finish_reason=finish, reasoning_tokens=int(details.get('reasoning_tokens') or 0))
             result['output'] = content
     except TimeoutError:
@@ -70,8 +75,8 @@ def call_api(prompt, options, context):
         meta['latency_ms'] = round((time.monotonic() - start) * 1000, 2)
     if key and any(key in str(value) for value in [result['output'], *meta.values()]):
         error = 'redacted'
-        for field in ('provider', 'requested_model', 'served_model', 'finish_reason'):
-            if key in str(meta[field]):
+        for field in ('provider', 'requested_model', 'served_model', 'served_provider', 'finish_reason'):
+            if key in str(meta.get(field)):
                 meta[field] = None
     if error:
         result.update(output='', error=error)

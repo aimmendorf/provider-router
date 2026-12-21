@@ -19,6 +19,7 @@ FREE_CAPACITY_META: dict[str, dict] = {
     'groq': dict(rpd=1000, tpd=200000), 'openrouter': dict(rpd=50, funded_rpd=1000),
     'google': dict(rpd=250), 'cohere': dict(rpd=33), 'aihubmix': dict(rpd=100, tpd=1000000),
     'cloudflare': dict(rpd=100, capacity_mode='estimated'),
+    'alias': dict(capacity_mode='alias_pool'),
     'local-llama-swap': dict(capacity_mode='local_unlimited'),
     **{p: dict(rpd=100, capacity_mode='queue_bound') for p in ('nvidia', 'zai', 'ovh', 'kilo')},
 }
@@ -43,14 +44,17 @@ def configuration(args):
     url = args.base_url or 'http://127.0.0.1:%s' % spec['gateway']['port']
     endpoint(url)
     allowed = {p: spec['providers'][p]['allowed_models'] for p in spec['virtual_keys'][args.tier]['allowed_providers']}
+    aliases = {name: [rule['primary'], *rule['fallbacks']]
+               for name, rule in spec.get('routing_aliases', {}).items() if rule['virtual_key'] == args.tier}
     cases = load_suite(split(args.classes), args.quick)
     if args.command == 'list':
-        return dict(models=allowed, cases=[c['id'] for c in cases])
+        return dict(models=allowed, aliases=aliases, cases=[c['id'] for c in cases])
     models = split(args.models) or [p + '/' + ms[0] for p, ms in allowed.items()]
     providers = []
     for route in dict.fromkeys(models):
         p, _, model = route.partition('/')
-        if p not in allowed or not model or '*' in model or (model not in allowed[p] and '*' not in allowed[p]):
+        if route not in aliases and (p not in allowed or not model or '*' in model or
+                                     (model not in allowed[p] and '*' not in allowed[p])):
             raise ValueError('Specify an explicit model allowed by the selected tier')
         providers.append(dict(id='file://' + (ROOT / 'evals/bifrost_provider.py').as_posix(), label=route,
                               config=dict(model=route, base_url=url)))
@@ -77,11 +81,16 @@ def normalize(row, classes):
     meta = response.get('metadata') or {}
     route = (row.get('provider') or {}).get('label', '')
     provider, _, model = route.partition('/')
+    if route and '/' not in route:
+        provider, model = 'alias', route
     provider = meta.get('provider') or provider
     model = meta.get('requested_model') or model
     if not provider or not model:
         raise ValueError('Missing route in results')
     served = meta.get('served_model')
+    served_provider = meta.get('served_provider')
+    if served and served_provider:
+        served = served.removeprefix(served_provider + '/')
     usage = response.get('tokenUsage') or {}
     kind = classes[row['vars']['case_id']]
     failure = meta.get('error_kind') or response.get('error')
@@ -100,10 +109,11 @@ def normalize(row, classes):
         outcome = 'token_limit'
     elif not visible:
         outcome = 'other'
-    return dict(provider=provider, requested=model, actual=served, eval_class=kind, outcome=outcome,
+    return dict(provider=provider, requested=model, actual=served, served_provider=served_provider, eval_class=kind, outcome=outcome,
                 correct=bool(row.get('success') and outcome == 'answered'),
                 ms=meta.get('latency_ms', row.get('latencyMs', 0)), input_tokens=usage.get('prompt', 0),
-                output_tokens=usage.get('completion', 0), substituted=bool(served and served not in (model, provider+'/'+model)))
+                output_tokens=usage.get('completion', 0),
+                substituted=bool(provider != 'alias' and served and served not in (model, provider+'/'+model)))
 
 
 def summarize(provider, model, rows, funded=False):
@@ -130,13 +140,15 @@ def summarize(provider, model, rows, funded=False):
     cost = sum(r['input_tokens'] + r['output_tokens'] for r in rows) / max(1, passes)
     speed = dict(p50_ms=median(latencies), p95_ms=latencies[math.ceil(.95*len(rows))-1],
                  avg_tok_per_s=round(mean(speeds), 1) if speeds else 0, avg_tokens_per_pass=round(cost, 1))
-    router = model in ('openrouter/free', 'kilo-auto/free')
+    router = provider == 'alias' or model in ('openrouter/free', 'kilo-auto/free')
     substitution = dict(checked=sum(bool(r['actual']) for r in rows), substituted_count=sum(r['substituted'] for r in rows),
-                        served_models=sorted({r['actual'] for r in rows if r['actual']}), is_meta_router=router)
+                        is_meta_router=router, served_models=sorted({
+                            (r['served_provider'] + '/' if r.get('served_provider') else '') + r['actual']
+                            for r in rows if r['actual']}))
     capacity = FREE_CAPACITY_META.get(provider.removesuffix('-free'), {})
     mode = capacity.get('capacity_mode')
     daily = None
-    label = {'local_unlimited': 'local', 'queue_bound': 'queue-bound'}.get(mode, 'unknown')
+    label = {'alias_pool': 'alias-pool', 'local_unlimited': 'local', 'queue_bound': 'queue-bound'}.get(mode, 'unknown')
     if 'rpd' in capacity and mode != 'queue_bound':
         rpd = capacity.get('funded_rpd', capacity['rpd']) if funded else capacity['rpd']
         daily = round(cap/100 * rel/100 * min(rpd, capacity.get('tpd', math.inf)/max(1, cost)), 1)
@@ -168,10 +180,12 @@ def score(path, root, funded=False):
     with (root / 'eval-results.jsonl').open('a', encoding='utf-8') as stream:
         for (provider, model), rows in groups.items():
             item = summarize(provider, model, rows, funded)
-            models[provider+'/'+model] = dict(item, eval_run_id=run_id, utc=now)
+            route = model if provider == 'alias' else provider+'/'+model
+            models[route] = dict(item, eval_run_id=run_id, utc=now)
             for row in rows:
+                source = (row['served_provider'] or 'bifrost-alias') if provider == 'alias' else provider
                 row.update(utc=now, eval_run_id=run_id, tier_grade=item['tier'], capability_pct=item['capability_pct'],
-                           provider='local-main' if provider == 'local-llama-swap' else provider.removesuffix('-free'))
+                           provider='local-main' if source == 'local-llama-swap' else source.removesuffix('-free'))
                 print(json.dumps(row), file=stream)
     save(card, models)
     return models

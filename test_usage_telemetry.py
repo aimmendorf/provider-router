@@ -245,6 +245,8 @@ foreach ($file in Get-ChildItem *.ps1) {
             self.assertEqual(ut.read_llama_swap_models(example), ["qwen9", "coder"])
             routes = ut.read_bifrost_spec_summary(root / "bifrost/spec.json")
             assert routes is not None
+            self.assertEqual(list(routes["free_aliases"]), ["free-fast", "free-structured", "free-balanced"])
+            self.assertEqual(routes["free_aliases"]["free-fast"][0], "groq-free/qwen/qwen3.8-27b")
             self.assertEqual(routes["freepool_ids"], ["aihubmix", "cloudflare", "cohere", "google", "groq", "kilo",
                                                      "nvidia", "openrouter", "ovh", "zai"])
             self.assertEqual(routes["virtual_keys"]["free-cloud"], dict(request_max_limit=250, request_reset_duration="1h"))
@@ -307,6 +309,9 @@ foreach ($file in Get-ChildItem *.ps1) {
             bridge = json.loads(raw)
             self.assertEqual(set(bridge), {"schema_version", "observed_utc", "paid", "gateway", "local", "teammates"})
             self.assertEqual(bridge["schema_version"], 1)
+            routes = ut.read_bifrost_spec_summary(root / "bifrost/spec.json")
+            assert routes is not None
+            self.assertEqual(bridge["gateway"]["configured_routes"]["free_aliases"], routes["free_aliases"])
             self.assertEqual(bridge["teammates"], dict(available=True, running=2, total=7, succeeded=3, failed=2))
             self.assertLess(len(raw), 10000)
             for value in (*self.private, "hidden", "worker-", str(root)):
@@ -368,6 +373,13 @@ Invoke-Control L
             cfg = {"llama_swap": self.origin, "bifrost": {"url": "http://[::1]:8080"}, "ollama_url": None}
             (Path(tmp) / "local-hosts.json").write_text(json.dumps(cfg), encoding="utf8")
             fixture = self.fixture(Path(tmp))
+            (Path(tmp) / "evals").mkdir()
+            (Path(tmp) / "evals/scorecard.json").write_text(json.dumps({
+                "groq-free/test-cloud": dict(tier="S", capability_pct=95),
+                "local-llama-swap/test-local": dict(tier="A", capability_pct=75)}))
+            (Path(tmp) / "eval-results.jsonl").write_text("\n".join(
+                json.dumps(dict(provider=p, requested=m, outcome="answered", correct=True))
+                for p, m in [("groq", "test-cloud"), ("local-main", "test-local")]))
             env = dict(os.environ, LOCALAPPDATA=tmp, PROVIDER_ROUTER_TEAMMATES_DB=str(fixture["teammates_db"]))
             target = Path(tmp) / "latest-snapshot.json"
             target.write_bytes(b"preserve")
@@ -406,6 +418,7 @@ Invoke-Control L
                 self.assertIn(f"[{section}]".encode(), output)
             self.assertIn(b"Metric: Weighted eq [M]", output)
             self.assertIn(b"Model Performance & Quiz Ledger", output)
+            self.assertIn(b"Aliases: free-fast, free-structured, free-balanced", output)
             for sentinel in self.private:
                 self.assertNotIn(sentinel.encode(), output)
             for label in (b"PAUSED", b"Bifrost Gateway", b"Gateway: online", b"Bifrost: ONLINE", b"1 prov-429", b"2 pol-429",
@@ -413,6 +426,8 @@ Invoke-Control L
                           b"worker-5", b"3 1/1", b"Teammates: 2 running / 7 runs", b"free-cloud", b"250/1h"):
                 self.assertIn(label, output)
             expanded = subprocess.check_output(command + ["-ExpandAll"], env=env, timeout=45)
+            self.assertIn(b"[S] test-cloud", expanded)
+            self.assertIn(b"[A] test-local", expanded)
             for label in (b"[GW]", b"2 models: qwen9, coder14", b"worker-2", b"partial", b"Work A/P/R/B", b"[5] TOKEN-TO-QUOTA CALIBRATION MATRIX"):
                 self.assertIn(label, expanded)
             for sentinel in self.private:
@@ -795,10 +810,17 @@ class TestFreePoolAndModelPerformance(unittest.TestCase):
                     {"model": "gemini-4-neon", "windows": {"weekly": {"tot_per_1pct": 1_200_000.0}}}
                 ]
             }
+            card = Path(td) / "evals/scorecard.json"
+            card.parent.mkdir()
+            card.write_text("{")
+            self.assertTrue(all(r["eval_tier"] is None for r in ut.build_model_performance(hdb, Path(td), cals)))
+            card.write_text(json.dumps({"groq-free/qwen/qwen3.8-27b": dict(tier="S", capability_pct=90)}))
             rows = ut.build_model_performance(hdb, Path(td), cals)
             neon = next(r for r in rows if r["model"] == "gemini-4-neon-high")
             groq = next(r for r in rows if r["model"] == "qwen/qwen3.8-27b")
             self.assertEqual(neon["tier"], "paid")
+            self.assertIsNone(neon["eval_tier"])
+            self.assertEqual((groq["eval_tier"], groq["eval_cap_pct"]), ("S", 90.0))
             self.assertEqual(neon["work"]["accepted"], 1)
             self.assertEqual(neon["work"]["partial"], 1)
             self.assertAlmostEqual(neon["work"]["accept_rate"], 50.0, places=1)

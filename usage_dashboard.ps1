@@ -1027,6 +1027,11 @@ function Render-Dashboard([datetime]$now) {
                     Add-Row $rowText 'gw:bifrost'
                     Add-Row "    $($C.Dim)$hint$($C.Reset)"
                 } else { Add-Row "$rowText  $($C.Dim)$hint$($C.Reset)" 'gw:bifrost' }
+                $aliases = Get-Prop $routes 'free_aliases'
+                if ($aliases) {
+                    $names = @($aliases.PSObject.Properties | ForEach-Object { $_.Name })
+                    if ($names.Count) { Add-Row ("    Aliases: " + ($names -join ', ')) }
+                }
                 if ($open) {
                     Add-Row "    Gateway: $($gateway.status)  |  provider breakdown"
                     foreach ($row in @($gateway.providers)) {
@@ -1226,6 +1231,8 @@ function Render-Dashboard([datetime]$now) {
                 $mArr = if ($mOpen) { $G.Exp } else { $G.Col }
 
                 $modelLabel = [string]$mp.model
+                $grade = Get-Prop $mp 'eval_tier'
+                if ($grade -in @('S','A','B','C','Drop')) { $modelLabel = "[$grade] $modelLabel" }
                 if ($modelLabel.Length -gt 31) { $modelLabel = $modelLabel.Substring(0, 30) + '~' }
                 $pt = "$($mp.provider)/$($mp.tier)"
                 if ($pt.Length -gt 12) { $pt = $pt.Substring(0, 12) }

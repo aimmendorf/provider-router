@@ -81,6 +81,8 @@ def source(p):
 
 
 def validate_spec(spec: dict):
+    require(set(spec) <= {'gateway', 'providers', 'virtual_keys', 'routing_aliases', 'loopback_fixtures'},
+            'Unexpected spec field')
     g, providers, keys = spec['gateway'], spec['providers'], spec['virtual_keys']
     require(g['host'] == '127.0.0.1' and type(g['port']) is int and 0 < g['port'] <= 65535
             and g['pricing_cache_dir'] == 'cache' and all(g[k] is True for k in FLAGS),
@@ -138,6 +140,23 @@ def validate_spec(spec: dict):
                     {m for n in names for m in providers[n]['allowed_models']}, 'Cloud allowlist mismatch')
             require(type(vk['request_max_limit']) is int and vk['request_max_limit'] > 0 and
                     re.fullmatch('[1-9][0-9]*[smh]', vk['request_reset_duration']), 'Invalid cap')
+    aliases = spec.get('routing_aliases', {})
+    require(isinstance(aliases, dict), 'Invalid routing aliases')
+    cloud = keys['free-cloud']
+    for name, rule in aliases.items():
+        require(isinstance(name, str) and re.fullmatch('free-[a-z0-9-]{0,59}', name), 'Invalid alias name')
+        require(isinstance(rule, dict) and set(rule) <= {'description', 'priority', 'virtual_key', 'primary', 'fallbacks'}
+                and rule.get('virtual_key') == 'free-cloud' and isinstance(rule.get('description', ''), str)
+                and len(rule.get('description', '')) <= 200 and type(rule.get('priority')) is int
+                and 0 <= rule['priority'] <= 1000 and isinstance(rule.get('fallbacks'), list), 'Invalid alias rule')
+        seen = set()
+        for route in [rule.get('primary'), *rule['fallbacks']]:
+            require(isinstance(route, str) and route not in seen, 'Invalid or duplicate alias route')
+            seen.add(route)
+            provider, _, model = route.partition('/')
+            require(provider != 'local-llama-swap' and provider in cloud['allowed_providers']
+                    and providers[provider]['tier'] == 'free-cloud' and model in providers[provider]['allowed_models']
+                    and model in cloud['allowed_models'], 'Alias route outside cloud allowlist')
     return spec
 
 
@@ -271,7 +290,10 @@ def provision(base_url, setup_token, spec, env_keys, *, emit_keys=False):
         if name == 'free-cloud':
             payload['rate_limit'] = {k: vk[k] for k in ('request_max_limit', 'request_reset_duration')}
         saved = upsert(vk_path, payload, current.get(name))['virtual_key']
-        actual = api(vk_path + '/' + saved['id'])['virtual_key']
+        ident = saved.get('id') or current.get(name)
+        require(ident, 'Missing virtual key ID')
+        current[name] = ident
+        actual = api(vk_path + '/' + str(ident))['virtual_key']
         require(not actual.get('allow_all_providers') and rules(actual['provider_configs']) == rules(configs),
                 'Virtual key scope mismatch')
         for config in actual['provider_configs']:
@@ -281,6 +303,28 @@ def provision(base_url, setup_token, spec, env_keys, *, emit_keys=False):
         for k, v in payload.get('rate_limit', {}).items():
             require(actual['rate_limit'][k] == v, 'Rate cap mismatch')
         result[name] = (saved.get('value') or actual.get('value')) if emit_keys else '***'
+    # Even a spec without aliases must retire previously managed rules.
+    path = '/api/governance/routing-rules'
+    page = api(path)
+    rows = page if isinstance(page, list) else page['rules'] or []
+    scope = current['free-cloud']
+    managed = {}
+    for row in rows:
+        if row.get('scope') != 'virtual_key' or row.get('scope_id') != scope:
+            continue
+        name = row.get('name') or ''
+        if name.startswith('free-'):
+            require(name not in managed and row.get('id'), 'Ambiguous routing rule')
+            managed[name] = row['id']
+    for name, rule in spec.get('routing_aliases', {}).items():
+        provider, _, model = rule['primary'].partition('/')
+        payload = dict(name=name, description=rule.get('description', ''), enabled=True,
+                       cel_expression=f'model == "{name}"', targets=[dict(provider=provider, model=model, weight=1.0)],
+                       fallbacks=list(rule['fallbacks']), scope='virtual_key', scope_id=scope,
+                       chain_rule=False, priority=rule['priority'])
+        upsert(path, payload, managed.pop(name, None))
+    for ident in managed.values():
+        api(path + '/' + str(ident), 'DELETE')
     return result
 
 

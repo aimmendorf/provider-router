@@ -147,13 +147,24 @@ model per provider unless selected explicitly. Local wildcards need an explicit
 runner uses npx promptfoo; native needs only Python. `view` prints the viewer
 command. Keep run files private; they include model replies.
 
+Use `-Models free-fast,free-structured,free-balanced` to benchmark the
+free-cloud aliases. Send these names without a provider prefix; Bifrost tries
+ordered fallbacks on rate limits or server errors. `list` shows the chains.
+Provisioning manages the `free-` rule namespace only on the free-cloud key;
+removing an alias retires its rule. Alias scores show the serving routes, not
+a fixed daily yield. The dashboard lists aliases in [2] and model grades in [4].
+
+Promptfoo defaults to 4 concurrent cloud requests (`-Concurrency 1` through
+`8`; `0` restores the default). Local runs always use one request at a time
+and finish each model before loading the next, then print one scorecard.
+
 JSON edits, Python repairs, review, tool selection, long-context retrieval and
 concise operations use deterministic checks. Repairs use an AST-restricted
 Python subset and a timed subprocess, not OS-level containment. Use a disposable
 isolated environment for untrusted workloads. Compare like-for-like suites:
 `evals/scorecard.json` keeps the latest run per route; scoring appends attempts
 to `eval-results.jsonl`. Yield estimates combine quality, reliability and token
-cost with nominal quotas (OpenRouter defaults to unfunded; Python `score --funded`
+cost with nominal quotas (OpenRouter defaults to unfunded; `-Funded`
 uses funded capacity). Queue-bound and local routes have no fixed yield.
 
 ## Track 3: local GPU lifecycle

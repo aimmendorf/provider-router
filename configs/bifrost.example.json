@@ -212,6 +212,44 @@
       }
     }
   },
+  "routing_aliases": {
+    "free-fast": {
+      "virtual_key": "free-cloud",
+      "priority": 10,
+      "primary": "groq-free/qwen/qwen3.8-27b",
+      "fallbacks": [
+        "groq-free/openai/gpt-oss-20b",
+        "cloudflare-free/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "cloudflare-free/@cf/qwen/qwen3.8-27b",
+        "kilo-free/kilo-auto/free",
+        "openrouter-free/openrouter/free"
+      ]
+    },
+    "free-structured": {
+      "virtual_key": "free-cloud",
+      "priority": 20,
+      "primary": "groq-free/openai/gpt-oss-120b",
+      "fallbacks": [
+        "cloudflare-free/@cf/openai/gpt-oss-120b",
+        "kilo-free/kilo-auto/free",
+        "nvidia-free/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "cloudflare-free/@cf/qwen/qwen2.5-coder-32b-instruct",
+        "openrouter-free/openrouter/free"
+      ]
+    },
+    "free-balanced": {
+      "virtual_key": "free-cloud",
+      "priority": 30,
+      "primary": "groq-free/qwen/qwen3.8-27b",
+      "fallbacks": [
+        "groq-free/openai/gpt-oss-120b",
+        "cloudflare-free/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "cloudflare-free/@cf/openai/gpt-oss-120b",
+        "kilo-free/kilo-auto/free",
+        "openrouter-free/openrouter/free"
+      ]
+    }
+  },
   "virtual_keys": {
     "local-only": {
       "tier": "local",

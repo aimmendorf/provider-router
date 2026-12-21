@@ -136,8 +136,10 @@ class Harness(unittest.TestCase):
                     return
                 handler.send_response(200)
                 handler.end_headers()
-                data = dict(model='alternate', choices=[dict(finish_reason='stop', message=dict(content=replies.get(prompt, secret)))],
+                data: dict = dict(model='alternate', choices=[dict(finish_reason='stop', message=dict(content=replies.get(prompt, secret)))],
                             usage=dict(prompt_tokens=100, completion_tokens=20, completion_tokens_details=dict(reasoning_tokens=7)))
+                if body['model'] == 'free-fast':
+                    data['extra_fields'] = dict(routing_info=dict(provider='groq-free', model='alternate'))
                 handler.wfile.write(json.dumps(data).encode())
         server = HTTPServer(('127.0.0.1', 0), Handler)
         thread = threading.Thread(target=server.serve_forever, args=(.01,))
@@ -165,6 +167,25 @@ class Harness(unittest.TestCase):
         return subprocess.check_output([sys.executable, '-B', ROOT/'eval_scorecard.py', command,
                                         '--data-dir', self.root, *args], text=True, timeout=30,
                                        env=dict(os.environ, EVAL_BIFROST_VK='synthetic-test-key')).strip()
+
+    def test_alias_end_to_end(self):
+        self.mock_gateway()
+        self.assertIn('free-fast', json.loads(self.cli('list'))['aliases'])
+        self.assertEqual(json.loads(self.cli('list', '--tier', 'local-only'))['aliases'], {})
+        run = Path(self.cli('run-native', '--base-url', self.url, '--models', 'free-fast', '--quick'))
+        provider, = json.loads((run/'promptfooconfig.yaml').read_bytes())['providers']
+        self.assertEqual(provider['label'], 'free-fast')
+        self.assertEqual(provider['config']['model'], 'free-fast')
+        self.assertEqual(self.requests[0][2]['model'], 'free-fast')
+        self.cli('score', '--results', run/'results.json')
+        item = json.loads(self.cli('render', '--json'))['free-fast']
+        self.assertEqual(item['yield_label'], 'alias-pool')
+        self.assertIsNone(item['daily_yield'])
+        self.assertTrue(item['substitution']['is_meta_router'])
+        self.assertEqual(item['substitution']['served_models'], ['groq-free/alternate'])
+        self.assertEqual(item['substitution']['substituted_count'], 0)
+        self.assertNotIn('alias/free-fast', self.cli('render'))
+        self.assertEqual(json.loads((self.root/'eval-results.jsonl').read_text().splitlines()[0])['provider'], 'groq')
 
     def test_offline_end_to_end(self):
         self.mock_gateway()
@@ -212,6 +233,10 @@ class Harness(unittest.TestCase):
         opts = ['-DataDir', self.root, '-Python',sys.executable,'-Json']
         listing = json.loads(subprocess.check_output([*cmd,'list',*opts], timeout=15))
         self.assertEqual(len(listing['models']), 10)
+        for value in ('-1', '9'):
+            failed = subprocess.run([*cmd, 'run', '-Concurrency', value, *opts], capture_output=True, timeout=15)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(b'Concurrency', failed.stderr)
         self.assertEqual(json.loads(subprocess.check_output([*cmd,'scorecard',*opts], timeout=15)), {})
         blocked = subprocess.run([*cmd,'run','-Tier','local-only',*opts], capture_output=True, timeout=15)
         self.assertNotEqual(blocked.returncode, 0)
@@ -232,3 +257,27 @@ class Harness(unittest.TestCase):
             self.assertEqual(json.loads(output)[MODEL]['capability_pct'], 100)
             self.assertEqual(len(self.requests), 6)
             self.assertTrue(all(key == 'synthetic-test-key' for _, key, _ in self.requests))
+            shutil.copyfile(spec_path.parent/'free-cloud.dpapi', spec_path.parent/'local-only.dpapi')
+            # Shadow npx in this process only; exercise real generation, scoring and JSON rendering.
+            stub = r"""
+function npx.cmd {
+    $cfg = Get-Content -Raw $args[4] | ConvertFrom-Json
+    $route = $cfg.providers[0].label
+    $previous = @(Get-Content -ErrorAction SilentlyContinue batches.txt).Count
+    $scores = Get-Content -Raw evals/scorecard.json | ConvertFrom-Json
+    if (@($scores.PSObject.Properties).Count -ne ($previous + 1)) { throw 'batch not scored' }
+    "$route $($cfg.providers.Count) $($args[-2]) $($args[-1])" | Add-Content batches.txt
+    $row = @{ provider=$cfg.providers[0]; vars=$cfg.tests[0].vars; response=@{output='ok'}; success=$true }
+    @{results=@{results=@($row)}} | ConvertTo-Json -Depth 10 | Set-Content -Encoding ASCII $args[6]
+    'mock table'
+}
+& $env:TEST_SCRIPT run -DataDir . -Python $env:TEST_PYTHON -Quick -Json """
+            for selection in ('-Tier local-only -ApproveGpu -Concurrency 8 -Models local-llama-swap/a,local-llama-swap/b',
+                              '-Models free-fast', '-Models free-balanced -Concurrency 7'):
+                raw = subprocess.check_output([*base, '-Command', stub + selection], cwd=self.root, timeout=30,
+                                              env=dict(os.environ, TEST_SCRIPT=str(script), TEST_PYTHON=sys.executable))
+                card = json.loads(raw)
+            self.assertEqual(len(card), 5)
+            self.assertEqual((self.root/'batches.txt').read_text().splitlines(), [
+                'local-llama-swap/a 1 --max-concurrency 1', 'local-llama-swap/b 1 --max-concurrency 1',
+                'free-fast 1 --max-concurrency 4', 'free-balanced 1 --max-concurrency 7'])

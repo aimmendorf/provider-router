@@ -36,6 +36,24 @@ class StackTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 bf.normalize_bare_origin(url)
 
+    def test_alias_validation(self):
+        aliases = self.spec['routing_aliases']
+        self.assertEqual(set(aliases), {'free-fast', 'free-structured', 'free-balanced'})
+        rule = aliases['free-fast']
+        for name in ('fast', 'free-a/b', 'free-A'):
+            with patch.dict(aliases, {name: rule}), self.assertRaises(ValueError):
+                bf.validate_spec(self.spec)
+        for change in (dict(primary='local-llama-swap/m'), dict(fallbacks=['local-llama-swap/m']),
+                       dict(virtual_key='local-only'), dict(primary='groq-free/unknown'),
+                       dict(fallbacks=[rule['primary']]), dict(priority=True), dict(priority=1001),
+                       dict(description='x'*201), dict(fallbacks=None), dict(enabled=False)):
+            with self.subTest(change=change), patch.dict(rule, change), self.assertRaises(ValueError):
+                bf.validate_spec(self.spec)
+        with patch.dict(rule, fallbacks=[]):
+            bf.validate_spec(self.spec)
+        del self.spec['routing_aliases']
+        bf.validate_spec(self.spec)
+
     def test_tier_isolation(self):
         for key, bad in [('local-only', 'groq-free'), ('free-cloud', 'local-llama-swap')]:
             providers = self.spec['virtual_keys'][key]['allowed_providers']
@@ -185,6 +203,9 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
         providers, keys, virtual = {}, {}, {}
         calls = []
         vk = '/api/governance/virtual-keys'
+        routing = '/api/governance/routing-rules'
+        rules = {}
+        changes = []
 
         class Management(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
@@ -194,7 +215,18 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
                 calls.append((self.command, self.headers.get('X-Bifrost-Setup-Token')))
                 path = self.path
                 payload = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))) or '{}')
-                if path.startswith(vk):
+                if path.startswith(routing):
+                    if self.command == 'GET':
+                        reply = dict(rules=list(rules.values())) if rules else []
+                    else:
+                        ident = 'id-' + payload['name'] if self.command == 'POST' else path.split('/')[-1]
+                        changes.append((self.command, ident))
+                        if self.command == 'DELETE':
+                            reply = rules.pop(ident)
+                        else:
+                            rules[ident] = dict(payload, id=ident)
+                            reply = dict(rule=rules[ident])
+                elif path.startswith(vk):
                     if payload:
                         name = payload['name']
                         for config in payload['provider_configs']:
@@ -220,7 +252,7 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
                 self.end_headers()
                 self.wfile.write(json.dumps(reply).encode())
 
-            do_POST = do_PUT = do_GET
+            do_DELETE = do_POST = do_PUT = do_GET
 
         keyless = {'ovh-free', 'kilo-free'}
         keyed = set(self.providers) - keyless
@@ -234,9 +266,30 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
             try:
                 for verb in ('POST', 'PUT'):
                     calls.clear()
+                    changes.clear()
+                    if verb == 'PUT':
+                        for name, scope in [('free-stale', 'free-cloud'), ('custom-rule', 'free-cloud'),
+                                            ('free-other', 'local-only')]:
+                            rules[name] = dict(id=name, name=name, scope='virtual_key', scope_id=scope)
                     with redirect_stdout(log), redirect_stderr(log):
                         result = bf.provision(f'http://127.0.0.1:{server.server_port}', 'setup-secret', self.spec, env)
-                    self.assertEqual([v for v, _ in calls if v != 'GET'], [verb] * (len(self.providers) + len(keyed) + len(virtual)))
+                    aliases = self.spec['routing_aliases']
+                    expected = [(verb, 'id-' + name) for name in aliases]
+                    if verb == 'PUT':
+                        expected.append(('DELETE', 'free-stale'))
+                        self.assertIn('custom-rule', rules)
+                        self.assertIn('free-other', rules)
+                        self.assertNotIn('free-stale', rules)
+                    self.assertEqual(changes, expected)
+                    self.assertEqual([v for v, _ in calls if v != 'GET'],
+                                     [verb] * (len(self.providers) + len(keyed) + len(virtual)) + [v for v, _ in expected])
+                    for name, rule in aliases.items():
+                        saved = rules['id-' + name]
+                        self.assertEqual(saved['scope_id'], 'free-cloud')
+                        self.assertEqual(saved['cel_expression'], f'model == "{name}"')
+                        self.assertEqual(saved['fallbacks'], rule['fallbacks'])
+                        p, m = rule['primary'].split('/', 1)
+                        self.assertEqual(saved['targets'], [dict(provider=p, model=m, weight=1.0)])
                     self.assertTrue(all(t == 'setup-secret' for _, t in calls))
                     self.assertNotIn('secret', str(result) + log.getvalue())
                     self.assertIn('/' + 'a'*32 + '/ai', providers['cloudflare-free']['network_config']['base_url'])
