@@ -84,7 +84,9 @@ def normalize(row, classes):
     served = meta.get('served_model')
     usage = response.get('tokenUsage') or {}
     kind = classes[row['vars']['case_id']]
-    failure = meta.get('error_kind') or response.get('error') or row.get('error')
+    failure = meta.get('error_kind') or response.get('error')
+    if not failure and not response and not meta.get('http_status'):
+        failure = row.get('error')
     status = meta.get('http_status') or 200
     if status >= 400:
         failure = 'HTTP_5xx' if status >= 500 else f'HTTP_{status}'
@@ -177,14 +179,14 @@ def score(path, root, funded=False):
 
 def render(models):
     width = max([39, *(len(r) for r in models)])
-    print(f"{'Tier':4} {'Provider / Model':{width}}  Cap%  Rel%  Code  JSON   Rev  Tool  LCtx   Ops     p50   Tok/s   Yield/d")
+    print(f"{'Tier':4} {'Provider / Model':{width}}  Cap%  Rel%  Code  JSON   Rev  Tool  LCtx   Ops     p50   Tok/s      Yield/d")
     for route, m in sorted(models.items(), key=lambda x: ('S A B C Drop'.split().index(x[1]['tier']), -x[1]['capability_pct'])):
         values = [m['capability_pct'], m['reliability_pct']] + [m['classes'][k]['score_pct'] for k in CLASSES]
         cells = ''.join('     -' if v is None else f'{v:6.1f}' for v in values)
         speed = m['speed']
         daily = m['yield_label'] if m['daily_yield'] is None else m['daily_yield']
         name = route.encode('ascii', 'replace').decode()
-        print(f"{m['tier']:4} {name:{width}}{cells}{speed['p50_ms']:8.0f}{speed['avg_tok_per_s']:8.1f}{daily!s:>10}")
+        print(f"{m['tier']:4} {name:{width}}{cells}{speed['p50_ms']:8.0f}{speed['avg_tok_per_s']:8.1f}  {daily!s:>11}")
 
 
 def main():

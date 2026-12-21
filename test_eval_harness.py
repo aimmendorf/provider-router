@@ -80,6 +80,14 @@ class Harness(unittest.TestCase):
         wrapped = sc.normalize(dict(provider=dict(label=MODEL), vars=dict(case_id='csv'),
                                     error='Provider error: HTTP_429', response={}), {'csv': 'concise_ops'})
         self.assertEqual(wrapped['outcome'], 'HTTP_429')
+        wrong = sc.normalize(dict(provider=dict(label=MODEL), vars=dict(case_id='csv'), success=False,
+                                  error='verified', response=dict(output='bad', metadata=dict(http_status=200, finish_reason='stop'))),
+                             {'csv': 'concise_ops'})
+        self.assertEqual((wrong['outcome'], wrong['correct']), ('answered', False))
+        trunc = sc.normalize(dict(provider=dict(label=MODEL), vars=dict(case_id='csv'), success=False,
+                                  error='visible', response=dict(output='', metadata=dict(http_status=200, finish_reason='length'))),
+                             {'csv': 'concise_ops'})
+        self.assertEqual((trunc['outcome'], trunc['correct']), ('token_limit', False))
 
     def test_math(self):
         for cap, rel, expected in [(80,90,'S'), (65,80,'A'), (50,70,'B'), (35,50,'C'), (99,49,'Drop')]:
