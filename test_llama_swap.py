@@ -20,7 +20,7 @@ class Assets(unittest.TestCase):
     def test_template(self):
         text = CONFIG.read_text(encoding='utf8')
         active = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
-        for item in ('performance:\n  disabled: true', 'globalTTL: 30', 'unloadTimeout: 10',
+        for item in ('performance:\n  disabled: true', 'globalTTL: 120', 'unloadTimeout: 10',
                      'exclusive: true', 'swap: true', 'members: [qwen9, coder]', 'use: group',
                      'apiKeys: ["${env.MAIN_SWAP_KEY}"]', 'path: "${env.LLAMA_SWAP_STORE_PATH}"',
                      '${env.LLAMA_SERVER_EXE}', '${env.GGUF_DIR}', '  qwen9:', '  coder:'):

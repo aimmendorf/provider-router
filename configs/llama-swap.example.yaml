@@ -7,18 +7,18 @@ store:
   path: "${env.LLAMA_SWAP_STORE_PATH}"
 performance:
   disabled: true
-globalTTL: 30
+globalTTL: 120
 unloadTimeout: 10
 models:
   qwen9:
     cmd: >-
       "${env.LLAMA_SERVER_EXE}" --host 127.0.0.1 --port ${PORT} --alias qwen9
       -m "${env.GGUF_DIR}/Qwen_Qwen3.5-9B-Q6_K.gguf"
-      --ctx-size 4096 --parallel 1 --fit on --fit-target 2048 --no-webui
+      -fa on -ctk q8_0 -ctv q8_0 --ctx-size 16384 --parallel 1 --fit on --fit-target 1024 --no-webui
   coder:
     cmd: >-
       "${env.LLAMA_SERVER_EXE}" --host 127.0.0.1 --port ${PORT} --alias coder
-      -m "${env.GGUF_DIR}/coder.gguf" --no-webui
+      -m "${env.GGUF_DIR}/coder.gguf" -fa on -ctk q8_0 -ctv q8_0 --ctx-size 8192 --parallel 1 --fit on --fit-target 1024 --no-webui
   # In a flat folder like Downloads/kcpp, explicitly pair the matching
   # mmproj with its vision model; never pick the first projector by glob.
   # Add vision to main.members when enabling. --no-webui disables the backend
