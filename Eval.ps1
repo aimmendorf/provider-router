@@ -4,7 +4,7 @@ param(
     [ValidateSet('free-cloud','local-only')][string]$Tier = 'free-cloud',
     [string[]]$Models = @(), [string[]]$Classes = @(), [switch]$Quick,
     [ValidateSet('promptfoo','native')][string]$Runner = 'promptfoo',
-    [switch]$ApproveGpu, [string]$DataDir = $env:PROVIDER_ROUTER_DATA_DIR,
+    [switch]$ApproveGpu, [switch]$Funded, [string]$DataDir = $env:PROVIDER_ROUTER_DATA_DIR,
     [string]$Python = '', [switch]$Json
 )
 $ErrorActionPreference = 'Stop'
@@ -73,6 +73,8 @@ if ($Action -eq 'run') {
         $env:PROMPTFOO_PYTHON = $oldPython
         $secure.Dispose()
     }
-    Invoke-Engine 'score' @('--results',$results)
+    $scoreArgs = @('--results',$results)
+    if ($Funded) { $scoreArgs += '--funded' }
+    Invoke-Engine 'score' $scoreArgs
 }
 Invoke-Engine 'render' @()

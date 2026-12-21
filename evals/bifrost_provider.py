@@ -33,7 +33,7 @@ def call_api(prompt, options, context):
             raise ValueError('Missing configuration')
         transport = http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection
         conn = transport('127.0.0.1' if url.hostname == 'localhost' else url.hostname, url.port,
-                         timeout=cfg.get('timeout', 90))
+                         timeout=cfg.get('timeout', 120))
         body = dict(model=cfg['model'], messages=[dict(role='user', content=prompt)], temperature=0,
                     max_tokens=int(context.get('vars', {}).get('max_tokens', 512)))
         conn.request('POST', '/v1/chat/completions', json.dumps(body),
