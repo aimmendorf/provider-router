@@ -176,6 +176,15 @@ try {
             Use-GatewayAuth
             $config = Get-Content -LiteralPath $Spec -Raw | ConvertFrom-Json
             foreach ($item in $config.providers.PSObject.Properties) {
+                if ($item.Value.network_config.base_url.Contains('{account_id}')) {
+                    $file = Join-Path $DataDir 'FreePool\cloudflare-account-id.txt'
+                    $account = $env:CLOUDFLARE_ACCOUNT_ID
+                    if (Test-Path -LiteralPath $file) { $account = [IO.File]::ReadAllText($file).Trim() }
+                    if (!$account -or $account -cnotmatch '\A[a-fA-F0-9]{16,64}\z') { throw 'Invalid account ID' }
+                    $name = 'BIFROST_ACCOUNT_ID_' + $item.Name
+                    $restore[$name] = [Environment]::GetEnvironmentVariable($name)
+                    [Environment]::SetEnvironmentVariable($name, $account)
+                }
                 if ($item.Value.PSObject.Properties['is_key_less'] -and $item.Value.is_key_less) { continue }
                 if ($item.Value.PSObject.Properties['api_key_source']) {
                     $source = $item.Value.api_key_source

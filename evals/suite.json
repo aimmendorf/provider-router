@@ -1,0 +1,180 @@
+[
+  {
+    "id": "relay",
+    "class": "json_edit",
+    "quick": true,
+    "prompt": "Return ONLY raw JSON {\"summary\":string,\"edits\":[{\"target\":string,\"replacement\":string}]}. Each target must be unique in the source. Preserve everything else. Replace timeout_ms=500 with timeout_ms=900 and retry=2 with retry=0.\n[service]\nname=relay\nregion=west\nmode=write\naudit=false\n[limits]\ntimeout_ms=500\nretry=2\nttl=60\nburst=10",
+    "max_tokens": 512,
+    "expected": {
+      "timeout_ms=500": "timeout_ms=900",
+      "retry=2": "retry=0"
+    },
+    "source": "[service]\nname=relay\nregion=west\nmode=write\naudit=false\n[limits]\ntimeout_ms=500\nretry=2\nttl=60\nburst=10"
+  },
+  {
+    "id": "ledger",
+    "class": "json_edit",
+    "quick": false,
+    "prompt": "Return ONLY raw JSON {\"summary\":string,\"edits\":[{\"target\":string,\"replacement\":string}]}. Each target must be unique in the source. Preserve everything else. Replace audit=false with audit=true and region=west with region=north.\n[service]\nname=ledger\nregion=west\nmode=write\naudit=false\n[limits]\ntimeout_ms=500\nretry=2\nttl=60\nburst=10",
+    "max_tokens": 512,
+    "expected": {
+      "audit=false": "audit=true",
+      "region=west": "region=north"
+    },
+    "source": "[service]\nname=ledger\nregion=west\nmode=write\naudit=false\n[limits]\ntimeout_ms=500\nretry=2\nttl=60\nburst=10"
+  },
+  {
+    "id": "cache",
+    "class": "json_edit",
+    "quick": false,
+    "prompt": "Return ONLY raw JSON {\"summary\":string,\"edits\":[{\"target\":string,\"replacement\":string}]}. Each target must be unique in the source. Preserve everything else. Replace mode=write with mode=read and ttl=60 with ttl=30.\n[service]\nname=cache\nregion=west\nmode=write\naudit=false\n[limits]\ntimeout_ms=500\nretry=2\nttl=60\nburst=10",
+    "max_tokens": 512,
+    "expected": {
+      "mode=write": "mode=read",
+      "ttl=60": "ttl=30"
+    },
+    "source": "[service]\nname=cache\nregion=west\nmode=write\naudit=false\n[limits]\ntimeout_ms=500\nretry=2\nttl=60\nburst=10"
+  },
+  {
+    "id": "merge_windows",
+    "class": "code_fix",
+    "quick": true,
+    "prompt": "Return one Python function only; no imports, decorators or helpers. Return sorted merged closed [start,end] lists from unsorted valid integer pairs, merging overlaps including touching. Do not mutate input.\ndef merge_windows(windows):\n    return sorted(windows)",
+    "max_tokens": 768,
+    "expected": null
+  },
+  {
+    "id": "bill_blocks",
+    "class": "code_fix",
+    "quick": false,
+    "prompt": "Return one Python function only; no imports, decorators or helpers. Return integer charge for nonnegative minutes: first 7 free, then 4 per started 15-minute block, capped at 20.\ndef bill_blocks(minutes):\n    return min(20, (minutes-7)//15*4)",
+    "max_tokens": 768,
+    "expected": null
+  },
+  {
+    "id": "stable_latest",
+    "class": "code_fix",
+    "quick": false,
+    "prompt": "Return one Python function only; no imports, decorators or helpers. Given [key,version] rows return a list of keys in first appearance order paired with their highest integer version (list of lists).\ndef stable_latest(rows):\n    return list(dict(rows).items())",
+    "max_tokens": 768,
+    "expected": null
+  },
+  {
+    "id": "limit",
+    "class": "code_review",
+    "quick": true,
+    "prompt": "Review numbered diff. Only raw JSON {\"has_bug\":bool,\"bug_line\":int|null,\"category\":\"boundary\"|\"mutation\"|\"none\",\"explanation\":string}. Identify faulty operation or null and none if clean.\n1 def admit(count, capacity):\n-2     return count < capacity\n+2     return count <= capacity\nContract: admit one more only if the resulting count fits.",
+    "max_tokens": 512,
+    "expected": [
+      2,
+      "boundary"
+    ]
+  },
+  {
+    "id": "prune",
+    "class": "code_review",
+    "quick": false,
+    "prompt": "Review numbered diff. Only raw JSON {\"has_bug\":bool,\"bug_line\":int|null,\"category\":\"boundary\"|\"mutation\"|\"none\",\"explanation\":string}. Identify faulty operation or null and none if clean.\n1 def prune(ids):\n-2     ids[:] = [x for x in ids if x >= 0]\n+2     for x in ids:\n+3         if x < 0:\n+4             ids.remove(x)\nContract: remove all negative integers in place.",
+    "max_tokens": 512,
+    "expected": [
+      4,
+      "mutation"
+    ]
+  },
+  {
+    "id": "total",
+    "class": "code_review",
+    "quick": false,
+    "prompt": "Review numbered diff. Only raw JSON {\"has_bug\":bool,\"bug_line\":int|null,\"category\":\"boundary\"|\"mutation\"|\"none\",\"explanation\":string}. Identify faulty operation or null and none if clean.\n1 def total(values):\n-2     return sum([x for x in values])\n+2     return sum(values)\nContract: sum a list of integers.",
+    "max_tokens": 512,
+    "expected": null
+  },
+  {
+    "id": "page",
+    "class": "tool_calling",
+    "quick": true,
+    "prompt": "Tools: page(team:str,severity:high|low,incident:int), scale(service:str,replicas:int), inspect(service:str), pause(job:int). ONLY raw JSON {\"tool\":name or null,\"arguments\":object,\"reason\":nonempty string}. If unsupported use null and empty arguments. Page team edge at severity high for incident 37.",
+    "max_tokens": 512,
+    "expected": [
+      "page",
+      {
+        "team": "edge",
+        "severity": "high",
+        "incident": 37
+      }
+    ]
+  },
+  {
+    "id": "scale",
+    "class": "tool_calling",
+    "quick": false,
+    "prompt": "Tools: page(team:str,severity:high|low,incident:int), scale(service:str,replicas:int), inspect(service:str), pause(job:int). ONLY raw JSON {\"tool\":name or null,\"arguments\":object,\"reason\":nonempty string}. If unsupported use null and empty arguments. Scale api to 3 replicas.",
+    "max_tokens": 512,
+    "expected": [
+      "scale",
+      {
+        "service": "api",
+        "replicas": 3
+      }
+    ]
+  },
+  {
+    "id": "abstain",
+    "class": "tool_calling",
+    "quick": false,
+    "prompt": "Tools: page(team:str,severity:high|low,incident:int), scale(service:str,replicas:int), inspect(service:str), pause(job:int). ONLY raw JSON {\"tool\":name or null,\"arguments\":object,\"reason\":nonempty string}. If unsupported use null and empty arguments. Delete the backup.",
+    "max_tokens": 512,
+    "expected": [
+      null,
+      {}
+    ]
+  },
+  {
+    "id": "owner",
+    "class": "long_context",
+    "quick": true,
+    "prompt": "Which team owns the rollback target for incident R17? Return only the value or UNKNOWN if not recorded.",
+    "max_tokens": 512,
+    "expected": "indigo"
+  },
+  {
+    "id": "port",
+    "class": "long_context",
+    "quick": false,
+    "prompt": "What numeric port serves the recovery alias for incident R42? Return only the value or UNKNOWN if not recorded.",
+    "max_tokens": 512,
+    "expected": "7319"
+  },
+  {
+    "id": "missing",
+    "class": "long_context",
+    "quick": false,
+    "prompt": "What is the approved incident budget for R17? Return only the value or UNKNOWN if not recorded.",
+    "max_tokens": 512,
+    "expected": "UNKNOWN"
+  },
+  {
+    "id": "csv",
+    "class": "concise_ops",
+    "quick": true,
+    "prompt": "Exactly one line, no commentary. Sorted unique lowercase CSV without spaces for: zinc elm pine elm",
+    "max_tokens": 64,
+    "expected": "elm,pine,zinc"
+  },
+  {
+    "id": "verdict",
+    "class": "concise_ops",
+    "quick": false,
+    "prompt": "Exactly one line, no commentary. Emit PASS: healthy if errors=0, WARN: retry if 1-4, FAIL: budget exceeded otherwise. errors=5",
+    "max_tokens": 64,
+    "expected": "FAIL: budget exceeded"
+  },
+  {
+    "id": "status",
+    "class": "concise_ops",
+    "quick": false,
+    "prompt": "Exactly one line, no commentary. Normalize State: READY, Workers: 003 to lowercase state=value workers=integer (no leading zeros).",
+    "max_tokens": 64,
+    "expected": "state=ready workers=3"
+  }
+]

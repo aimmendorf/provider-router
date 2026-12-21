@@ -51,7 +51,12 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def normalize_bare_origin(url: str) -> str:
+def normalize_bare_origin(url: str, *, allow_account=False) -> str:
+    if '{account_id}' in url:
+        require(allow_account and url.startswith('https://') and url.count('{account_id}') == 1
+                and '{account_id}' in urlsplit(url).path.split('/'), 'Invalid account placeholder')
+        normalize_bare_origin(url.replace('{account_id}', 'account'))
+        return url.rstrip('/')
     u = urlsplit(url)
     require(u.hostname and u.username is None and u.port != 0 and
             (u.scheme == 'https' or u.hostname in LOOPBACK) and
@@ -60,6 +65,15 @@ def normalize_bare_origin(url: str) -> str:
             not u.path.rstrip('/').lower().endswith('/v1beta/openai'),
             'Use HTTPS or loopback, without a /v1 suffix')
     return url.rstrip('/')
+
+
+def resolve_provider_base_url(name, raw_url, env_keys):
+    if '{account_id}' not in raw_url:
+        return normalize_bare_origin(raw_url)
+    normalize_bare_origin(raw_url, allow_account=True)
+    acct = env_keys.get('BIFROST_ACCOUNT_ID_' + name) or env_keys.get('CLOUDFLARE_ACCOUNT_ID')
+    require(isinstance(acct, str) and re.fullmatch('[a-fA-F0-9]{16,64}', acct), 'Invalid account ID')
+    return normalize_bare_origin(raw_url.replace('{account_id}', acct))
 
 
 def source(p):
@@ -75,7 +89,7 @@ def validate_spec(spec: dict):
     endpoints = set()
     for name, p in providers.items():
         net = p['network_config']
-        u = urlsplit(normalize_bare_origin(net['base_url']))
+        u = urlsplit(normalize_bare_origin(net['base_url'], allow_account=p['tier'] == 'free-cloud'))
         require(re.fullmatch('[a-z][a-z0-9-]*', name) and p['base_provider_type'] == 'openai'
                 and net['max_retries'] == 0 and set(net) == {'base_url', 'max_retries'}
                 and set(p) <= {'tier', 'base_provider_type', 'network_config', 'supports_responses',
@@ -193,6 +207,8 @@ def provision(base_url, setup_token, spec, env_keys, *, emit_keys=False):
         return api(path + '/' + str(ident), 'PUT', payload) if ident else api(path, 'POST', payload)
 
     providers = spec['providers']
+    urls = {n: resolve_provider_base_url(n, p['network_config']['base_url'], env_keys)
+            for n, p in providers.items()}
     credentials = {}
     for name, p in providers.items():
         if p.get('is_key_less'):
@@ -209,7 +225,7 @@ def provision(base_url, setup_token, spec, env_keys, *, emit_keys=False):
             'Refusing to reactivate a disabled virtual key')
     for name, p in providers.items():
         path = '/api/providers/' + name
-        net = dict(p['network_config'], base_url=normalize_bare_origin(p['network_config']['base_url']))
+        net = dict(p['network_config'], base_url=urls[name])
         if name in existing:
             require(existing[name]['network_config']['base_url'].rstrip('/') == net['base_url'],
                     'Refusing endpoint reassignment; use a new provider name')

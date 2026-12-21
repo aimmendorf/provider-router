@@ -190,6 +190,26 @@
         "chat_completion": "/api/gateway/chat/completions",
         "chat_completion_stream": "/api/gateway/chat/completions"
       }
+    },
+    "cloudflare-free": {
+      "tier": "free-cloud",
+      "base_provider_type": "openai",
+      "network_config": {
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai",
+        "max_retries": 0
+      },
+      "allowed_models": [
+        "@cf/qwen/qwen2.5-coder-32b-instruct",
+        "@cf/qwen/qwen3.8-27b",
+        "@cf/openai/gpt-oss-120b",
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+        "@cf/google/gemma-4-26b-a4b-it",
+        "@cf/zai-org/glm-5.3",
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+      ],
+      "api_key_source": {
+        "freepool_dpapi": "cloudflare"
+      }
     }
   },
   "virtual_keys": {
@@ -210,9 +230,17 @@
         "aihubmix-free",
         "zai-free",
         "ovh-free",
-        "kilo-free"
+        "kilo-free",
+        "cloudflare-free"
       ],
       "allowed_models": [
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+        "@cf/google/gemma-4-26b-a4b-it",
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "@cf/openai/gpt-oss-120b",
+        "@cf/qwen/qwen2.5-coder-32b-instruct",
+        "@cf/qwen/qwen3.8-27b",
+        "@cf/zai-org/glm-5.3",
         "DeepSeek-V4.1-Flash-1017",
         "Qwen3.5-397B-A17B",
         "Qwen3.8-27B",
@@ -254,7 +282,7 @@
         "z-ai/glm-5.3-flash",
         "z-ai/glm-5.3:free"
       ],
-      "request_max_limit": 100,
+      "request_max_limit": 250,
       "request_reset_duration": "1h"
     }
   }

@@ -165,6 +165,22 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
         self.assertEqual(calls[2:], [(path, True, False) for path in
                          ['/api/providers', '/api/governance/virtual-keys', '/metrics', '/api/denied']])
 
+    def test_account_template(self):
+        bf.validate_spec(self.spec)
+        self.assertEqual(len(self.spec['virtual_keys']['free-cloud']['allowed_models']), 47)
+        raw = self.providers['cloudflare-free']['network_config']['base_url']
+        for bad in ('z'*32, 'a'*15, 'b'*65, '../invalid', 'a'*16 + '/..'):
+            with self.assertRaises(ValueError) as error:
+                bf.resolve_provider_base_url('p', raw, {'CLOUDFLARE_ACCOUNT_ID': bad})
+            self.assertNotIn(bad, str(error.exception))
+        for url in (raw+'/v1', raw+'/..', raw+'?q', raw.replace('/{', '/x{'), 'https://{account_id}/ai'):
+            with self.assertRaises(ValueError):
+                bf.normalize_bare_origin(url, allow_account=True)
+        with self.assertRaises(ValueError):
+            bf.normalize_bare_origin(raw)
+        self.assertEqual(bf.resolve_provider_base_url('p', raw, {'CLOUDFLARE_ACCOUNT_ID': 'b'*16}),
+                         raw.replace('{account_id}', 'b'*16))
+
     def test_provision(self):
         providers, keys, virtual = {}, {}, {}
         calls = []
@@ -210,6 +226,7 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
         keyed = set(self.providers) - keyless
         env = {'BIFROST_DPAPI_' + n: 'provider-secret' for n in keyed}
         env['MAIN_SWAP_KEY'] = 'local-secret'
+        env['BIFROST_ACCOUNT_ID_cloudflare-free'] = 'a'*32
         log = io.StringIO()
         with HTTPServer(('127.0.0.1', 0), Management) as server:
             thread = threading.Thread(target=server.serve_forever, args=(.01,))
@@ -222,6 +239,8 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
                     self.assertEqual([v for v, _ in calls if v != 'GET'], [verb] * (len(self.providers) + len(keyed) + len(virtual)))
                     self.assertTrue(all(t == 'setup-secret' for _, t in calls))
                     self.assertNotIn('secret', str(result) + log.getvalue())
+                    self.assertIn('/' + 'a'*32 + '/ai', providers['cloudflare-free']['network_config']['base_url'])
+                    self.assertNotIn('a'*32, str(result) + log.getvalue())
                     self.assertEqual(set(keys), keyed)
                 keys['ovh-free'] = dict(name='ovh-free', id='stray')
                 with self.assertRaisesRegex(ValueError, 'Unexpected key'):
@@ -240,7 +259,7 @@ bifrost_provider_key_up{provider="p",key_name="other"} 0''')
             for row in rows:
                 self.assertEqual(row['key_ids'], [] if row['provider'] in keyless else ['*'])
                 self.assertEqual(row['allowed_models'], self.providers[row['provider']]['allowed_models'])
-        self.assertEqual(virtual['free-cloud']['rate_limit'], dict(request_max_limit=100, request_reset_duration='1h'))
+        self.assertEqual(virtual['free-cloud']['rate_limit'], dict(request_max_limit=250, request_reset_duration='1h'))
 
     def test_ascii(self):
         SCRIPT.read_bytes().decode('ascii')

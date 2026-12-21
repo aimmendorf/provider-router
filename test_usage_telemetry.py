@@ -245,9 +245,9 @@ foreach ($file in Get-ChildItem *.ps1) {
             self.assertEqual(ut.read_llama_swap_models(example), ["qwen9", "coder"])
             routes = ut.read_bifrost_spec_summary(root / "bifrost/spec.json")
             assert routes is not None
-            self.assertEqual(routes["freepool_ids"], ["aihubmix", "cohere", "google", "groq", "kilo",
+            self.assertEqual(routes["freepool_ids"], ["aihubmix", "cloudflare", "cohere", "google", "groq", "kilo",
                                                      "nvidia", "openrouter", "ovh", "zai"])
-            self.assertEqual(routes["virtual_keys"]["free-cloud"], dict(request_max_limit=100, request_reset_duration="1h"))
+            self.assertEqual(routes["virtual_keys"]["free-cloud"], dict(request_max_limit=250, request_reset_duration="1h"))
             snap = ut.collect_snapshot(**kwargs, no_network=True)
             self.assertEqual(snap["gateway"]["configured_routes"], routes)
             self.assertEqual(sorted(e["id"] for e in snap["free"] if e["bifrost_wired"]), routes["freepool_ids"])
@@ -410,7 +410,7 @@ Invoke-Control L
                 self.assertNotIn(sentinel.encode(), output)
             for label in (b"PAUSED", b"Bifrost Gateway", b"Gateway: online", b"Bifrost: ONLINE", b"1 prov-429", b"2 pol-429",
                           b"[2] ROUTER GATEWAY & LOCAL GPU", b"[4] TEAMMATES & MODEL LEDGER", b"Hermes Teammates (default)", b"fixture-local",
-                          b"worker-5", b"3 1/1", b"Teammates: 2 running / 7 runs", b"free-cloud", b"100/1h"):
+                          b"worker-5", b"3 1/1", b"Teammates: 2 running / 7 runs", b"free-cloud", b"250/1h"):
                 self.assertIn(label, output)
             expanded = subprocess.check_output(command + ["-ExpandAll"], env=env, timeout=45)
             for label in (b"[GW]", b"2 models: qwen9, coder14", b"worker-2", b"partial", b"Work A/P/R/B", b"[5] TOKEN-TO-QUOTA CALIBRATION MATRIX"):

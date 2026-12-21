@@ -117,8 +117,8 @@ Use separate `local-only` and `free-cloud` Virtual Keys, stored with DPAPI.
 Never configure fallback across tiers or use the setup token as a client key.
 Use a bare origin without `/v1` for llama-swap. Preserve required provider
 prefixes such as `/api` for OpenRouter and `/openai` for Groq: Bifrost appends
-`/v1/chat/completions` by default. The nine-provider free-cloud example caps
-requests at 100/hour. Google, Z.AI and Kilo use native `request_path_overrides`
+`/v1/chat/completions` by default. The ten-provider free-cloud example caps
+requests at 250/hour. Google, Z.AI and Kilo use native `request_path_overrides`
 for chat and streaming. OVH and Kilo use `is_key_less`: no stored provider
 keys and no upstream Authorization header. Verify free eligibility before use;
 the request cap is not a billing guarantee.
@@ -126,6 +126,35 @@ the request cap is not a billing guarantee.
 Both `/v1/responses` and `/anthropic/v1/messages`
 require upstream Responses support; send `anthropic-version: 2023-06-01`
 for the latter.
+
+Cloudflare Workers Free (#10) uses the FreePool `cloudflare` DPAPI token.
+Keep `{account_id}` in the spec. Provision reads `FreePool\cloudflare-account-id.txt`
+under DataDir or `CLOUDFLARE_ACCOUNT_ID` (16-64 hex digits). The resolved URL
+is stored by the gateway, not in the example. Review changes before provisioning.
+
+## Standardized model value evaluation
+
+    .\Eval.ps1 list
+    .\Eval.ps1 run -Quick -Models groq-free/openai/gpt-oss-20b
+    .\Eval.ps1 run -Runner native -Classes json_edit,code_fix
+    .\Eval.ps1 scorecard -Json
+    .\Eval.ps1 view
+
+`run` uses the provisioned spec and selected tier's DPAPI virtual key. It sends
+real requests: 18 synthetic cases per model (6 with `-Quick`), first allowlisted
+model per provider unless selected explicitly. Local wildcards need an explicit
+`local-llama-swap/<model>` plus `-Tier local-only -ApproveGpu`. The default
+runner uses npx promptfoo; native needs only Python. `view` prints the viewer
+command. Keep run files private; they include model replies.
+
+JSON edits, Python repairs, review, tool selection, long-context retrieval and
+concise operations use deterministic checks. Repairs use an AST-restricted
+Python subset and a timed subprocess, not OS-level containment. Use a disposable
+isolated environment for untrusted workloads. Compare like-for-like suites:
+`evals/scorecard.json` keeps the latest run per route; scoring appends attempts
+to `eval-results.jsonl`. Yield estimates combine quality, reliability and token
+cost with nominal quotas (OpenRouter defaults to unfunded; Python `score --funded`
+uses funded capacity). Queue-bound and local routes have no fixed yield.
 
 ## Track 3: local GPU lifecycle
 
