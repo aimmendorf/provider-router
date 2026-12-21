@@ -1,7 +1,13 @@
 # Provider Router
 
-Windows PowerShell 5.1 or PowerShell 7 on Windows, Python 3.10+ with SQLite.
-No pip packages required. Run commands from this directory.
+Local Windows control plane for LLM routing and quota telemetry: a live usage
+dashboard TUI, a loopback Bifrost gateway with zero-spend free-cloud failover
+aliases (`free-fast`, `free-structured`, `free-balanced`), `llama-swap` local
+GPU lifecycle controls (including a gaming pause lock), and a deterministic
+18-case model value eval harness.
+
+**Requirements:** Windows PowerShell 5.1 or PowerShell 7, Python 3.10+ with
+SQLite (no pip packages required). Run commands from this directory.
 
 ## Quick start (full local stack)
 
