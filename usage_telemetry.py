@@ -1085,8 +1085,13 @@ def poll_hermes_provider(
                         }
                     )
                 buckets.sort(key=lambda x: (WINDOW_ORDER.get(x["window"], 9), x["window"]))
-                if not buckets and unavail and re.search(r"rate\s*limit|retry\s*after|cooldown", unavail, re.I):
-                    retry_after = parse_retry_after(unavail, now)
+                if not buckets and unavail:
+                    if re.search(r"rate[\s-]*limit|retry[\s-]*after|cooldown", unavail, re.I):
+                        source = "cooldown"
+                        retry_after = parse_retry_after(unavail, now)
+                    else:
+                        source = "unavailable"
+                        res_err = "usage_unavailable"
             except Exception:
                 res_err = err.strip() or out.strip() or f"hermes usage exited {rc}"
     else:
@@ -1177,6 +1182,20 @@ def read_codex_rollout_latest(codex_dir: Path, now: datetime) -> tuple[str, list
 # ---------------------------------------------------------------------------
 # Dynamic window coupling + token calibration math
 # ---------------------------------------------------------------------------
+def cached_buckets(con: sqlite3.Connection, pool: str, now: datetime) -> list[dict[str, Any]]:
+    # Check expiry after selecting the newest reading; never revive superseded windows.
+    rows = con.execute("""
+        SELECT window, remaining_pct, reset_utc, ts_utc FROM poll_snapshots
+        WHERE id IN (SELECT MAX(id) FROM poll_snapshots WHERE pool = ? GROUP BY window)
+    """, (pool,))
+    buckets = []
+    for win, rem, reset, ts in rows:
+        expiry = parse_dt(reset)
+        if expiry and expiry > now:
+            buckets.append(dict(window=win, remaining_pct=rem, reset_utc=reset, asof_utc=ts, stale=False))
+    return sorted(buckets, key=lambda b: (WINDOW_ORDER.get(b["window"], 9), b["window"]))
+
+
 def record_live_observations(
     con: sqlite3.Connection,
     paid_pools: list[dict[str, Any]],
@@ -1247,7 +1266,13 @@ def record_live_observations(
 
     # Prune poll_snapshots & external_burn_events older than 7 days to keep DB compact
     cutoff = iso_utc(now - timedelta(days=7))
-    con.execute("DELETE FROM poll_snapshots WHERE ts_utc < ?", (cutoff,))
+    # A monthly window can outlive the history cutoff. Keep only its latest valid reading.
+    con.execute("""
+        DELETE FROM poll_snapshots WHERE ts_utc < ? AND (
+            reset_utc IS NULL OR reset_utc <= ? OR
+            id NOT IN (SELECT MAX(id) FROM poll_snapshots GROUP BY pool, window)
+        )
+    """, (cutoff, ts))
     con.execute("DELETE FROM external_burn_events WHERE ts_utc < ?", (cutoff,))
 
     # Per-window watermarks (hermes:{pool}:{fam}:{win}) — ONLY advance on tick or window reset!
@@ -3443,9 +3468,15 @@ def build_bridge_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
         binding = (entry.get("coupling") or {}).get("binding")
         buckets = {b["window"]: {k: b.get(k) for k in ("remaining_pct", "effective_pct", "reset_utc")}
                    for b in entry.get("buckets", []) if not b.get("stale")}
+        source = entry.get("source")
+        if source == "log":
+            source = "cached"
+        error = "poll_failed" if entry.get("error") and source != "cached" else None
+        if source == "unavailable" and not buckets:
+            error = "usage_unavailable"
         paid[entry["pool"]] = dict(provider=entry.get("provider"), title=entry.get("title"),
-            source=entry.get("source"), binding=binding if binding in ("5h", "weekly", "monthly", "exhausted") else None,
-            buckets=buckets, retry_after_utc=entry.get("retry_after_utc"), error="poll_failed" if entry.get("error") else None)
+            source=source, binding=binding if binding in ("5h", "weekly", "monthly", "exhausted") else None,
+            buckets=buckets, retry_after_utc=entry.get("retry_after_utc"), error=error)
     gw = snap.get("gateway") or {}
     routes = gw.get("configured_routes")
     if routes is not None:
@@ -3548,7 +3579,12 @@ def collect_snapshot(
                 ],
             )
 
-        all_paid = ["agy", "codex", "google", "anthropic"]
+        hermes_pools = {
+            "codex": ("openai-codex", "Codex"),
+            "google": ("google-ai-ultra", "Google AI Ultra"),
+            "anthropic": ("anthropic", "Claude OAuth"),
+        }
+        all_paid = ["agy", *hermes_pools]
         wanted = [p.lower() for p in providers_filter] if providers_filter else all_paid
         wanted = [p for p in all_paid if p in wanted]
 
@@ -3563,6 +3599,7 @@ def collect_snapshot(
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(wanted))) as ex:
                 futs: dict[str, concurrent.futures.Future] = {}
                 for p in wanted:
+                    slug, title = hermes_pools.get(p, (p, p))
                     cd = cooldowns.get(p)
                     if not force_cooldown and cd and cd[0] and cd[0] > now:
                         paid_results[p] = {
@@ -3570,8 +3607,8 @@ def collect_snapshot(
                             "source": "cooldown_cache",
                             "pools": [
                                 {
-                                    "pool": "anthropic" if p == "anthropic" else p,
-                                    "title": "Claude OAuth" if p == "anthropic" else p,
+                                    "pool": slug,
+                                    "title": title,
                                     "provider": p,
                                     "subtitle": "",
                                     "source": "cooldown",
@@ -3589,17 +3626,9 @@ def collect_snapshot(
                         continue
                     if p == "agy":
                         futs[p] = ex.submit(poll_agy, agy_exe, now)
-                    elif p == "codex":
+                    else:
                         futs[p] = ex.submit(
-                            poll_hermes_provider, hermes_exe, "codex", "openai-codex", "openai-codex", "Codex", now, codex_dir
-                        )
-                    elif p == "google":
-                        futs[p] = ex.submit(
-                            poll_hermes_provider, hermes_exe, "google", "google-ai-ultra", "google-ai-ultra", "Google AI Ultra", now, None
-                        )
-                    elif p == "anthropic":
-                        futs[p] = ex.submit(
-                            poll_hermes_provider, hermes_exe, "anthropic", "anthropic", "anthropic", "Claude OAuth", now, None
+                            poll_hermes_provider, hermes_exe, p, slug, slug, title, now, codex_dir if p == "codex" else None
                         )
                 for p, fut in futs.items():
                     r = fut.result()
@@ -3655,6 +3684,11 @@ def collect_snapshot(
         # 4. Compute dynamic coupling, token calibrations, burn rates, and Provider Router evals
         coupling_stats = compute_coupling_stats(con)
         for pe in paid_pools:
+            # Restore only after recording live observations so cache hits never train calibration.
+            if pe["source"] == "unavailable" and not pe["buckets"]:
+                cached = cached_buckets(con, pe["pool"], now)
+                if cached:
+                    pe.update(source="cached", buckets=cached, error=None)
             pe["coupling"] = apply_dynamic_coupling(pe, coupling_stats)
             for b in pe.get("buckets") or []:
                 b["burn"] = compute_burn_rates(

@@ -291,6 +291,91 @@ foreach ($file in Get-ChildItem *.ps1) {
                 self.assertEqual(get.call_args.args[0], 'http://localhost/v1/models')
                 self.assertEqual(ut.read_llama_swap_status(self.origin, live)['registered_models'], expected)
 
+    def test_hermes_unavailable_bridge_privacy(self):
+        now = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+        slug = "google-ai-ultra"
+        stderr = "PRIVATE_HERMES_STDERR"
+        for reason in ("Usage temporarily unavailable", "PRIVATE_QUOTA_REASON"):
+            with self.subTest(reason=reason):
+                data = dict(source="google", unavailable_reason=reason, windows=[])
+                with patch.object(ut, "run_cli_json", return_value=(0, json.dumps(data), stderr)):
+                    result = ut.poll_hermes_provider("hermes", "google", slug, slug, "Google AI Ultra", now)
+                self.assertEqual(result["source"], "unavailable")
+                self.assertIn(reason, result["pools"][0]["note"])
+                paid = ut.build_bridge_snapshot(dict(observed_utc=now.isoformat(), paid=result["pools"]))["paid"][slug]
+                self.assertEqual((paid["source"], paid["error"]), ("unavailable", "usage_unavailable"))
+                for private in (reason, stderr):
+                    self.assertNotIn(private, json.dumps(paid))
+
+    def test_hermes_anthropic_rate_limit_cooldown(self):
+        now = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+        data = dict(unavailable_reason="rate limit retry after 2m", windows=[])
+        with patch.object(ut, "run_cli_json", return_value=(0, json.dumps(data), "")):
+            result = ut.poll_hermes_provider("hermes", "anthropic", "anthropic", "anthropic", "Anthropic", now)
+        self.assertEqual(result["source"], "cooldown")
+        self.assertEqual(result["pools"][0]["retry_after_utc"], ut.iso_utc(now + timedelta(seconds=150)))
+
+    def test_google_monthly_bridge_cache_expires_at_reset(self):
+        slug = "google-ai-ultra"
+        now = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+        reset = now + timedelta(days=10)  # Beyond the normal seven-day history cutoff.
+        reason = "Usage temporarily unavailable"
+        stderr = "PRIVATE_HERMES_STDERR"
+        empty = dict(source="google", unavailable_reason=reason, windows=[])
+        live = dict(source=empty["source"], windows=[dict(label="monthly", used_percent=25,
+                                                         resets_at=reset.isoformat())])
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(ut, "utc_now") as clock,
+              patch.object(ut, "refresh_openrouter_free_catalog"),
+              patch.object(ut, "read_local_endpoints", return_value=[]), patch.object(ut, "run_cli_json") as cli):
+            root = Path(tmp)
+            kwargs = self.fixture(root)
+            kwargs.update(providers_filter=["google"], hermes_exe="fake", agy_exe="fake")
+            for at, data, source, count in [
+                    (now, empty, "unavailable", 0),
+                    (now + timedelta(minutes=1), live, "live", 1),
+                    (reset - timedelta(seconds=1), empty, "cached", 1),
+                    (reset, empty, "unavailable", 0)]:
+                with self.subTest(at=at, source=source):
+                    clock.return_value = at
+                    cli.return_value = (0, json.dumps(data), stderr)
+                    snap = ut.collect_snapshot(**kwargs)
+                    pool = next(p for p in snap["paid"] if p["pool"] == slug)
+                    self.assertEqual(pool["source"], source)
+                    raw = (root / "latest-snapshot.json").read_bytes()
+                    self.assertLess(len(raw), 65536)
+                    bridge = json.loads(raw)
+                    self.assertEqual(bridge["schema_version"], 1)
+                    paid = bridge["paid"][slug]
+                    self.assertEqual(paid["source"], source)
+                    for private in (reason, stderr):
+                        self.assertNotIn(private, json.dumps(paid))
+                    if source == "unavailable":
+                        self.assertEqual(paid["error"], "usage_unavailable")
+                        self.assertFalse(paid["buckets"])
+                    else:
+                        self.assertIsNone(paid["error"])
+                        monthly = paid["buckets"]["monthly"]
+                        self.assertEqual((monthly["remaining_pct"], monthly["effective_pct"]), (75, 75))
+                    with closing(sqlite3.connect(kwargs["db_path"])) as db:
+                        rows = db.execute("SELECT source, remaining_pct FROM poll_snapshots "
+                                          "WHERE pool=? AND window='monthly'", (slug,)).fetchall()
+                    self.assertEqual(rows, [("live", 75)] * count)
+
+    def test_google_cooldown_preserves_pool_and_skips_second_poll(self):
+        now = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+        data = dict(unavailable_reason="rate-limited; retry-after 2m", windows=[])
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(ut, "utc_now", return_value=now),
+              patch.object(ut, "refresh_openrouter_free_catalog"),
+              patch.object(ut, "read_local_endpoints", return_value=[]),
+              patch.object(ut, "run_cli_json", return_value=(0, json.dumps(data), "")) as cli):
+            kwargs = self.fixture(Path(tmp))
+            kwargs.update(providers_filter=["google"], hermes_exe="fake", agy_exe="fake")
+            for _ in range(2):
+                paid = ut.build_bridge_snapshot(ut.collect_snapshot(**kwargs))["paid"]["google-ai-ultra"]
+                self.assertEqual(paid["source"], "cooldown")
+                self.assertEqual(paid["retry_after_utc"], ut.iso_utc(now + timedelta(seconds=150)))
+            cli.assert_called_once()
+
     def test_latest_snapshot_bridge_contract_and_no_network_guard(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

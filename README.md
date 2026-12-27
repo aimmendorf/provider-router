@@ -72,6 +72,13 @@ Use `--no-write-latest` to suppress publication on a live poll. The full CLI
 snapshot also has `schema_version: 1`; `teammates.by_role` and the ten newest
 `recent_runs` are local metadata, not part of the compact bridge.
 
+When Hermes reports `unavailable_reason` without windows for Google AI Ultra
+(`google-ai-ultra`, `v1alpha:getUsagePerUserQuota`),
+`paid.google-ai-ultra` shows the last monthly reading as `cached` with a null
+`error` only until its reset. At or after reset, or without a prior reading,
+it reports `unavailable` with `error: usage_unavailable`. The bridge omits
+raw provider reasons and CLI stderr; cached readings are not new observations.
+
 ### Storage
 
 Start fresh under `%LOCALAPPDATA%\ProviderRouter`. Set `PROVIDER_ROUTER_DATA_DIR`
