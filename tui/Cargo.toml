@@ -1,0 +1,18 @@
+[package]
+name = "provider-router-tui"
+version = "3.0.0"
+edition = "2021"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

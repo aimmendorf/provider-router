@@ -16,3 +16,4 @@ configs/*.yaml
 !configs/*.example.yaml
 configs/*.json
 !configs/*.example.json
+tui/target/
