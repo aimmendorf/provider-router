@@ -20,7 +20,7 @@ from .calibration import (
     compute_token_calibrations,
 )
 from .db import (
-    cached_buckets, open_db, seed_from_astra_usage, seed_from_claude_usage, seed_from_codex_rollouts,
+    open_db, seed_from_astra_usage, seed_from_claude_usage, seed_from_codex_rollouts,
     seed_from_history_db,
 )
 from .freepool import read_freepool_endpoints
@@ -125,6 +125,20 @@ def _merge_totals(target, *sources):
                 dest[channel] = dest.get(channel, 0) + count
 
 
+def _restore_empty_pools(con, provider, result, hermes_pools, now):
+    rows = result.get("pools") or []
+    if result.get("unconfigured") or any(row.get("buckets") or row.get("source") == "cooldown" for row in rows):
+        return rows
+    cached = hydrate_cached_paid(con, [provider], hermes_pools, now)
+    if not cached:
+        return rows
+    reason = next((r.get("note") or r.get("error") for r in [result, *rows]
+                   if r.get("note") or r.get("error")), "empty poll")
+    for row in cached:
+        row.update(note=f"cached fallback: {reason}"[:240], elapsed_ms=result.get("elapsed_ms", 0))
+    return cached
+
+
 def collect_snapshot(
     db_path: Path = DEFAULT_DB_PATH,
     history_db: Path = DEFAULT_HISTORY_DB,
@@ -179,6 +193,7 @@ def collect_snapshot(
                     str(DEFAULT_LOCALAPPDATA / "Microsoft/WindowsApps/hermes.exe"),
                     r"C:\Program Files\WindowsApps\NousResearchInc.HermesAgent*\app\resources\agent-payload\bin\hermes.exe",
                 ],
+                prefer_fallbacks=True,
             )
         hermes_pools = {
             "codex": ("openai-codex", "Codex"),
@@ -243,25 +258,6 @@ def collect_snapshot(
                     elif r.get("pools") and any(pe.get("buckets") for pe in r["pools"]):
                         con.execute("DELETE FROM provider_cooldowns WHERE provider = ?", (p,))
 
-        # Flatten paid pools in deterministic order
-        paid_pools = hydrate_cached_paid(con, wanted, hermes_pools, now) if no_network else []
-        for p in wanted:
-            r = paid_results.get(p)
-            if not r:
-                continue
-            if r.get("pools"):
-                for pe in r["pools"]:
-                    pe["elapsed_ms"] = r.get("elapsed_ms", 0)
-                    paid_pools.append(pe)
-            elif r.get("error"):
-                paid_pools.append(
-                    {
-                        "pool": p, "title": p, "provider": p, "subtitle": "",
-                        "source": r.get("source", "live"),
-                        "buckets": [], "note": r.get("note"), "error": r.get("error"),
-                        "elapsed_ms": r.get("elapsed_ms", 0),
-                    }
-                )
         # 3. Record snapshots + live coupling + live Hermes token auto-pairing
         hermes_totals = read_hermes_token_totals(hermes_dbs if hermes_dbs is not None else DEFAULT_HERMES_DBS)
         if teammates_db is None:
@@ -270,20 +266,28 @@ def collect_snapshot(
         teammates_summary = _run_summary(teammates_db, runs, now)
         herdr_summary, worker_totals = read_herdr_state(resolved_herdr)
         _merge_totals(hermes_totals, _paid_teammate_totals(runs), worker_totals)
-        if not no_network:
+        if no_network:
+            paid_pools = hydrate_cached_paid(con, wanted, hermes_pools, now)
+        else:
             persisted_plans = load_persisted_plans(con)
-            for pe in paid_pools:
-                pe["plan"] = pe.get("plan") or persisted_plans.get(pe["pool"], "")
-            record_live_observations(con, paid_pools, hermes_totals, now)
+            live_pools = []
+            for p in wanted:
+                r = paid_results[p]
+                if not r.get("pools") and r.get("error"):
+                    r["pools"] = [dict(pool=p, title=p, provider=p, subtitle="", source=r.get("source", "live"),
+                                       buckets=[], note=r.get("note"), error=r["error"])]
+                for pe in r.get("pools") or []:
+                    pe["elapsed_ms"] = r.get("elapsed_ms", 0)
+                    pe["plan"] = pe.get("plan") or persisted_plans.get(pe["pool"], "")
+                    live_pools.append(pe)
+            record_live_observations(con, live_pools, hermes_totals, now)
+            # Restore only after recording so cache hits never train calibration.
+            paid_pools = [pe for p in wanted
+                          for pe in _restore_empty_pools(con, p, paid_results[p], hermes_pools, now)]
         con.commit()
         # 4. Compute dynamic coupling, token calibrations, burn rates, and Provider Router evals
         coupling_stats = compute_coupling_stats(con, {p["pool"]: p.get("plan", "") for p in paid_pools})
         for pe in paid_pools:
-            # Restore only after recording live observations so cache hits never train calibration.
-            if pe["source"] == "unavailable" and not pe["buckets"]:
-                cached = cached_buckets(con, pe["pool"], now)
-                if cached:
-                    pe.update(source="cached", buckets=cached, error=None)
             pe["coupling"] = apply_dynamic_coupling(pe, coupling_stats)
             for b in pe.get("buckets") or []:
                 b["burn"] = compute_burn_rates(

@@ -51,15 +51,14 @@ def hydrate_cached_paid(con, wanted, hermes_pools, now) -> list[dict[str, Any]]:
     return paid
 
 
-def resolve_exe(name: str, fallbacks: list[str]) -> str | None:
-    hit = shutil.which(name)
-    if hit:
+def resolve_exe(name: str, fallbacks: list[str], *, prefer_fallbacks: bool = False) -> str | None:
+    if not prefer_fallbacks and (hit := shutil.which(name)):
         return hit
     for pat in fallbacks:
-        matches = sorted(glob.glob(pat), key=lambda p: os.path.getmtime(p), reverse=True)
+        matches = [path for path in glob.glob(pat) if os.path.isfile(path)]
         if matches:
-            return matches[0]
-    return None
+            return max(matches, key=os.path.getmtime)
+    return shutil.which(name) if prefer_fallbacks else None
 
 
 def run_cli_json(cmd: list[str], timeout_s: int = 20) -> tuple[int, str, str]:
@@ -67,6 +66,7 @@ def run_cli_json(cmd: list[str], timeout_s: int = 20) -> tuple[int, str, str]:
         p = subprocess.run(
             cmd,
             stdin=subprocess.DEVNULL,
+            env={k: v for k, v in os.environ.items() if k not in ("PYTHONHOME", "PYTHONPATH")},
             capture_output=True,
             timeout=timeout_s,
             encoding="utf-8",
@@ -83,7 +83,7 @@ def poll_agy(agy_exe: str | None, now: datetime) -> dict[str, Any]:
     t0 = time.perf_counter()
     if not agy_exe:
         return {"provider": "agy", "source": "live", "pools": [], "error": "agy executable not found", "note": None, "retry_after": None, "elapsed_ms": 0}
-    rc, out, err = run_cli_json([agy_exe, "usage", "--json"])
+    rc, out, err = run_cli_json([agy_exe, "usage", "--json"], timeout_s=30)
     ms = int((time.perf_counter() - t0) * 1000)
     try:
         data = json.loads(out)

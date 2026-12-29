@@ -8,7 +8,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import usage_telemetry as ut
-from provider_router import teammates
+from provider_router import pollers, teammates
 
 CODEX = 'openai-codex'
 
@@ -18,6 +18,62 @@ class Accuracy(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db = ut.open_db(self.root / 'test.db')
         self.addCleanup(self.db.close)
+
+    def test_prefer_windowsapps_over_path(self):
+        exe = self.root / 'Microsoft/WindowsApps/hermes.exe'
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        with patch.object(pollers.shutil, 'which', return_value='stale.EXE'):
+            self.assertEqual(pollers.resolve_exe('hermes', [str(exe)]), 'stale.EXE')
+            self.assertEqual(pollers.resolve_exe('hermes', [str(exe)], prefer_fallbacks=True), str(exe))
+            self.assertEqual(pollers.resolve_exe('hermes', [], prefer_fallbacks=True), 'stale.EXE')
+
+    @patch.dict(os.environ, PYTHONHOME='host', PYTHONPATH='imports', KEEP='ok', clear=True)
+    def test_cli_environment(self):
+        with patch.object(pollers.subprocess, 'run') as run:
+            pollers.run_cli_json(['hermes'])
+        self.assertEqual(run.call_args.kwargs.get('env'), {'KEEP': 'ok'})
+        self.assertEqual(os.environ['PYTHONHOME'], 'host')
+
+    def test_agy_timeout(self):
+        with patch.object(pollers, 'run_cli_json', return_value=(-2, '', 'timeout')) as cli:
+            pollers.poll_agy('agy', ut.utc_now())
+        cli.assert_called_once_with(['agy', 'usage', '--json'], timeout_s=30)
+
+    def _failed_poll(self, provider, pools, windows, failure):
+        now = ut.utc_now()
+        reset = ut.iso_utc(now + timedelta(hours=2))
+        buckets = [dict(window=w, remaining_pct=65, reset_utc=reset) for w in windows]
+        rows = [dict(provider=provider, pool=p, buckets=buckets) for p in pools]
+        ut.record_live_observations(self.db, rows, {}, now - timedelta(minutes=1))
+        self.db.commit()
+        missing = self.root / 'missing'
+        with (patch.object(pollers, 'run_cli_json', return_value=failure),
+              patch('provider_router.snapshot.refresh_openrouter_free_catalog'),
+              patch('provider_router.snapshot.read_local_endpoints', return_value=[]),
+              patch('provider_router.snapshot.read_bifrost_gateway', return_value=None)):
+            snap = ut.collect_snapshot(db_path=self.root / 'test.db', data_dir=self.root, history_db=missing,
+                codex_dir=missing, hermes_dbs=[], teammates_db=missing, freepool_dir=missing, herdr_dir=missing,
+                local_hosts_config=missing, providers_filter=[provider], agy_exe='agy', hermes_exe='hermes',
+                no_network=False)
+        self.assertCountEqual([p['pool'] for p in snap['paid']], pools)
+        bridge = ut.build_bridge_snapshot(snap)['paid']
+        for row in snap['paid']:
+            self.assertIsNone(row['error'])
+            self.assertIn(failure[2], row['note'])
+            entry = bridge[row['pool']]
+            self.assertEqual((entry['source'], entry['error']), ('cached', None))
+            self.assertEqual({w: b['remaining_pct'] for w, b in entry['buckets'].items()}, dict.fromkeys(windows, 65))
+        counts = [self.db.execute(f'SELECT count(*) FROM {t}').fetchone()[0]
+                  for t in ('poll_snapshots', 'coupling_samples', 'token_cal_samples')]
+        self.assertEqual(counts, [len(pools) * len(windows), 0, 0])
+
+    def test_agy_cached_after_timeout(self):
+        self._failed_poll('agy', ['agy:Gemini Models', 'agy:Claude and GPT models'], ['weekly', '5h'],
+                          (-2, '', 'timed out after 30s'))
+
+    def test_google_cached_after_cli_failure(self):
+        self._failed_poll('google', ['google-ai-ultra'], ['monthly'], (1, '', 'bootstrap failed'))
 
     @patch.dict(os.environ)
     def test_paid_cache_and_filters(self):
