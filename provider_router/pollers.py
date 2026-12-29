@@ -12,8 +12,43 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .db import rollout_files
+from .db import cached_buckets, rollout_files
 from .timeutil import WINDOW_ORDER, iso_utc, norm_window, parse_dt, parse_retry_after
+
+
+def resolve_wanted_providers(all_paid, providers_filter, disabled_providers, config):
+    if providers_filter:
+        return providers_filter
+    if disabled_providers is None:
+        env = os.getenv("PROVIDER_ROUTER_DISABLED_PROVIDERS")
+        disabled_providers = env.split(",") if env is not None else config.get("disabled_providers", [])
+    disabled = {p.strip().lower() for p in disabled_providers}
+    return [p for p in all_paid if p not in disabled]
+
+
+def load_persisted_plans(con) -> dict[str, str]:
+    return dict(con.execute("SELECT substr(key, 6), value FROM meta WHERE key GLOB 'plan:*'"))
+
+
+def hydrate_cached_paid(con, wanted, hermes_pools, now) -> list[dict[str, Any]]:
+    plans = load_persisted_plans(con)
+    paid = []
+    for provider in wanted:
+        slug, title = hermes_pools.get(provider, (None, None))
+        pools = con.execute("SELECT DISTINCT pool FROM poll_snapshots WHERE provider = ? ORDER BY pool", (provider,))
+        for (pool,) in pools:
+            if provider == "agy" and pool.startswith("agy:"):
+                title = pool[4:]
+            elif pool != slug:
+                continue
+            buckets = cached_buckets(con, pool, now)
+            if not buckets:
+                continue
+            plan = plans.get(pool, "")
+            paid.append(dict(provider=provider, pool=pool, source="cached", plan=plan, buckets=buckets,
+                             title=f"{title} ({plan.capitalize()})" if plan else title,
+                             subtitle="", note=None, error=None, elapsed_ms=0))
+    return paid
 
 
 def resolve_exe(name: str, fallbacks: list[str]) -> str | None:

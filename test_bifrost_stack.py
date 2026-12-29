@@ -121,6 +121,23 @@ class StackTests(unittest.TestCase):
         self.assertTrue(bf.verify_served_model('demo', {'model': 'served-v2'})['substituted'])
         self.assertIsNone(bf.verify_served_model('demo', {})['substituted'])
 
+    @unittest.skipUnless(shutil.which('powershell.exe'), 'Windows PowerShell')
+    def test_metrics_empty_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy(SCRIPT, tmp)
+            raw = '{"groq-free": {"": {"key_up": 1}, "test": {"success": 2}}}'
+            (Path(tmp) / 'bifrost_bootstrap.py').write_text(f'print({raw!r})')
+            cmd = ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command']
+            call = "& './Bifrost.ps1' -Action metrics -DataDir . -Python $env:TEST_PYTHON"
+            for suffix in (' -Json', ' | ConvertTo-Json -Depth 8'):
+                with self.subTest(suffix=suffix):
+                    out = subprocess.check_output(cmd + [call + suffix], cwd=tmp, text=True, timeout=15,
+                        env=dict(os.environ, TEST_PYTHON=sys.executable, BIFROST_SETUP_TOKEN='fixture'))
+                    if suffix == ' -Json':
+                        self.assertEqual(out.strip(), raw)
+                    else:
+                        self.assertEqual(json.loads(out), json.loads(raw.replace('"":', '"_unlabeled":')))
+
     def test_metrics(self):
         metrics = bf.parse_prometheus_metrics(r'''# TYPE bifrost_success_requests_total counter
 bifrost_success_requests_total{provider="p",model="x\"y",selected_key_id="hidden",fallback_index="0"} 2

@@ -31,7 +31,8 @@ from .local_stack import (
     read_bifrost_spec_summary, read_llama_swap_models, read_local_endpoints,
 )
 from .observations import compute_burn_rates, record_live_observations
-from .pollers import poll_agy, poll_hermes_provider, resolve_exe
+from .pollers import (hydrate_cached_paid, load_persisted_plans, poll_agy, poll_hermes_provider,
+                      resolve_exe, resolve_wanted_providers)
 from .herdr import herdr_rollout_dirs, read_herdr_state
 from .teammates import (
     DEFAULT_HERMES_DBS, _paid_teammate_totals, _run_rows, _run_summary, read_hermes_token_totals,
@@ -148,6 +149,7 @@ def collect_snapshot(
     write_latest_snapshot: bool | None = None,
     scorecard_file: Path | None = None,
     herdr_dir: Path | None = None,
+    disabled_providers: list[str] | None = None,
 ) -> dict[str, Any]:
     now = utc_now()
     con = open_db(db_path)
@@ -184,8 +186,7 @@ def collect_snapshot(
             "anthropic": ("anthropic", "Claude OAuth"),
         }
         all_paid = ["agy", *hermes_pools]
-        wanted = [p.lower() for p in providers_filter] if providers_filter else all_paid
-        wanted = [p for p in all_paid if p in wanted]
+        wanted = resolve_wanted_providers(all_paid, providers_filter, disabled_providers, config)
         # Check persisted cooldowns (prevents hammering rate-limited endpoints like Anthropic OAuth)
         cooldowns = {
             row[0]: (parse_dt(row[1]), row[2])
@@ -243,7 +244,7 @@ def collect_snapshot(
                         con.execute("DELETE FROM provider_cooldowns WHERE provider = ?", (p,))
 
         # Flatten paid pools in deterministic order
-        paid_pools: list[dict[str, Any]] = []
+        paid_pools = hydrate_cached_paid(con, wanted, hermes_pools, now) if no_network else []
         for p in wanted:
             r = paid_results.get(p)
             if not r:
@@ -255,14 +256,9 @@ def collect_snapshot(
             elif r.get("error"):
                 paid_pools.append(
                     {
-                        "pool": p,
-                        "title": p,
-                        "provider": p,
-                        "subtitle": "",
+                        "pool": p, "title": p, "provider": p, "subtitle": "",
                         "source": r.get("source", "live"),
-                        "buckets": [],
-                        "note": r.get("note"),
-                        "error": r.get("error"),
+                        "buckets": [], "note": r.get("note"), "error": r.get("error"),
                         "elapsed_ms": r.get("elapsed_ms", 0),
                     }
                 )
@@ -275,6 +271,9 @@ def collect_snapshot(
         herdr_summary, worker_totals = read_herdr_state(resolved_herdr)
         _merge_totals(hermes_totals, _paid_teammate_totals(runs), worker_totals)
         if not no_network:
+            persisted_plans = load_persisted_plans(con)
+            for pe in paid_pools:
+                pe["plan"] = pe.get("plan") or persisted_plans.get(pe["pool"], "")
             record_live_observations(con, paid_pools, hermes_totals, now)
         con.commit()
         # 4. Compute dynamic coupling, token calibrations, burn rates, and Provider Router evals
@@ -324,7 +323,9 @@ def collect_snapshot(
         routes = read_bifrost_spec_summary(data_dir / "bifrost/spec.json")
         if gateway is not None:
             gateway["configured_routes"] = routes
+        archived_fp = set(config.get("archived_freepool", []))
         for entry in freepool:
+            entry["archived"] = entry["id"] in archived_fp
             entry["bifrost_wired"] = entry["id"] in (routes or {}).get("freepool_ids", [])
         model_perf = build_model_performance(history_db, freepool_dir, calibrations, eval_jsonl_file=eval_jsonl_file,
                                              run_rows=runs, scorecard_file=scorecard_file or data_dir / "evals/scorecard.json")
@@ -433,6 +434,7 @@ def main() -> int:
     ap.add_argument("--history-db", type=Path)
     ap.add_argument("--local-hosts-config", type=Path)
     ap.add_argument("--providers", default="", help="Comma-separated paid providers (agy,codex,google,anthropic)")
+    ap.add_argument("--disabled-providers", help="Comma-separated paid providers to skip unless --providers is set")
     ap.add_argument("--window-minutes", type=int, default=60)
     ap.add_argument("--min-points", type=int, default=3)
     ap.add_argument("--min-minutes", type=int, default=3)
@@ -455,7 +457,7 @@ def main() -> int:
             pass
         return {"online": False}
 
-    provs = [s.strip() for s in args.providers.split(",") if s.strip()] or None
+    provs = [s.strip().lower() for s in args.providers.split(",") if s.strip()] or None
     or_live = None
     or_raw = args.openrouter_live_json or os.environ.get("PROVIDER_ROUTER_OPENROUTER_LIVE_JSON")
     if or_raw:
@@ -477,6 +479,7 @@ def main() -> int:
         freepool_dir=args.freepool_dir or data_dir / "FreePool",
         local_hosts_config=args.local_hosts_config or hosts,
         providers_filter=provs,
+        disabled_providers=args.disabled_providers.split(",") if args.disabled_providers is not None else None,
         window_minutes=args.window_minutes,
         min_points=args.min_points,
         min_minutes=args.min_minutes,

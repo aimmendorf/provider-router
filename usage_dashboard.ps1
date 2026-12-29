@@ -762,7 +762,7 @@ function Render-Dashboard([datetime]$now) {
         if ($gwStatus -eq 'ONLINE') {
             $gt = $gateway.totals
             $gwColor = $C.Green
-            $gwStats = " ($($gt.success) ok, $($gt.provider_rate_limited_429 + $gt.policy_rate_limited_429) 429)"
+            $gwStats = " ($($gt.success) ok, $($gt.provider_rate_limited_429 + $gt.policy_rate_limited_429) 429$(if ((Get-Prop $gt 'other_errors') -gt 0) { ", $($gt.other_errors) err" }))"
         } elseif ($gwStatus -eq 'OFFLINE') { $gwColor = $C.Red }
         elseif ($gwStatus -eq 'AUTH_REQ') { $gwColor = $C.Yellow }
     }

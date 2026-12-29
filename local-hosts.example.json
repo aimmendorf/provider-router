@@ -1,4 +1,7 @@
 {
+  "herdr_dir": "",
+  "disabled_providers": [],
+  "archived_freepool": [],
   "ollama_url": "http://127.0.0.1:11434",
   "local_servers": [
     {

@@ -19,6 +19,61 @@ class Accuracy(unittest.TestCase):
         self.db = ut.open_db(self.root / 'test.db')
         self.addCleanup(self.db.close)
 
+    @patch.dict(os.environ)
+    def test_paid_cache_and_filters(self):
+        key = 'PROVIDER_ROUTER_DISABLED_PROVIDERS'
+        os.environ.pop(key, None)
+        cfg = self.root / 'hosts.json'
+        cfg.write_text(json.dumps(dict(disabled_providers=['Anthropic'], archived_freepool=['Groq'])))
+        missing = self.root / 'missing'
+        kwargs = dict(db_path=self.root / 'test.db', data_dir=self.root, local_hosts_config=cfg,
+                      history_db=missing, freepool_dir=missing, teammates_db=missing, hermes_dbs=[], codex_dir=missing)
+        now = ut.utc_now()
+        for provider, pool, hours in [('codex', CODEX, 2), ('agy', 'agy:Gemini Models', 1),
+                                      ('agy', 'agy:expired', -1), ('anthropic', 'anthropic', 1)]:
+            bucket = dict(window='weekly', remaining_pct=50, reset_utc=ut.iso_utc(now + timedelta(hours=hours)))
+            pe = dict(pool=pool, provider=provider, plan='Prolite' if pool == CODEX else '', buckets=[bucket])
+            ut.record_live_observations(self.db, [pe], {}, now)
+        self.db.commit()
+        snap = ut.collect_snapshot(**kwargs, no_network=True)
+        self.assertEqual([p['pool'] for p in snap['paid']], ['agy:Gemini Models', CODEX])
+        self.assertTrue(all(p['source'] == 'cached' for p in snap['paid']))
+        self.assertEqual(snap['paid'][1]['title'], 'Codex (Prolite)')
+        self.assertEqual(snap['paid'][1]['plan'], 'prolite')
+        self.assertTrue(next(p for p in snap['free'] if p['id'] == 'groq')['archived'])
+        self.assertFalse((self.root / 'latest-snapshot.json').exists())
+        os.environ[key] = 'agy, codex'
+        self.assertEqual([p['provider'] for p in ut.collect_snapshot(**kwargs, no_network=True)['paid']], ['anthropic'])
+        self.assertEqual(len(ut.collect_snapshot(**kwargs, no_network=True, disabled_providers=[])['paid']), 3)
+        kwargs.update(providers_filter=['codex'], write_latest_snapshot=False)
+        fallback = dict(pool=CODEX, provider='codex', title='Codex', source='unavailable', buckets=[], error=None, note=None)
+        with patch('provider_router.snapshot.poll_hermes_provider', return_value=dict(pools=[fallback])) as poll, \
+             patch('provider_router.snapshot.refresh_openrouter_free_catalog'), \
+             patch('provider_router.snapshot.read_local_endpoints', return_value=[]):
+            pe = ut.collect_snapshot(**kwargs)['paid'][0]
+            self.assertEqual((pe['source'], pe['plan']), ('cached', 'prolite'))
+            self.db.execute('INSERT INTO provider_cooldowns(provider,retry_after_utc,note) VALUES (?,?,?)',
+                            ('codex', ut.iso_utc(now + timedelta(hours=1)), 'test'))
+            self.db.commit()
+            pe = ut.collect_snapshot(**kwargs)['paid'][0]
+            self.assertEqual((pe['source'], pe['plan']), ('cooldown', 'prolite'))
+            poll.assert_called_once()
+
+    def test_ledger_aliases_and_eval_depth(self):
+        runs = [dict(dict.fromkeys(teammates._RUN_FIELDS), provider=p, model='x', status='succeeded')
+                for p in ('agy-acp', 'agy', 'local-llama-swap', 'groq-free', 'unknown-free')]
+        card = self.root / 'scorecard.json'
+        stamp = ut.iso_utc(ut.utc_now())
+        card.write_text(json.dumps({'groq-free/x': dict(tier='A', capability_pct=75, utc=stamp,
+                                                        classes={'a': dict(total=2), 'b': dict(total='4')})}))
+        rows = ut.build_model_performance(self.root / 'missing', self.root, {}, run_rows=runs, scorecard_file=card)
+        by = {r['provider']: r for r in rows}
+        self.assertEqual(set(by), {'agy', 'local-main', 'groq', 'unknown-free'})
+        self.assertEqual(by['agy']['work']['accepted'], 2)
+        self.assertIsNone(by['agy']['eval_quick'])
+        self.assertEqual(by['groq']['tier'], 'free')
+        self.assertEqual([by['groq'][k] for k in ('eval_cases', 'eval_quick', 'eval_utc')], [6, True, stamp])
+
     def test_migration(self):
         for table in ('token_cal_samples', 'coupling_samples'):
             self.db.execute(f'ALTER TABLE {table} DROP COLUMN plan_tag')

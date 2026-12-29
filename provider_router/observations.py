@@ -36,8 +36,7 @@ def record_live_observations(
         FROM poll_snapshots p
         JOIN (
             SELECT pool, window, MAX(id) AS mid
-            FROM poll_snapshots
-            GROUP BY pool, window
+            FROM poll_snapshots GROUP BY pool, window
         ) m ON p.id = m.mid
         """
     ).fetchall():
@@ -49,8 +48,9 @@ def record_live_observations(
     for p in paid_pools:
         pool = p["pool"]
         changed = p.get("buckets") and _plan_changed(con, pool, plans[pool])
-        prov = p["provider"]
-        src = p.get("source", "live")
+        prov, src = p["provider"], p.get("source", "live")
+        if src == "live" and plans[pool]:
+            con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"plan:{pool}", plans[pool]))
         cur_by_win: dict[str, dict[str, Any]] = {}
         for b in p.get("buckets") or []:
             if b.get("stale"):

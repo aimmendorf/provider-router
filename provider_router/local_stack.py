@@ -29,6 +29,8 @@ def load_local_hosts_config(config_path: Path | None) -> dict[str, Any]:
         ],
         "passive_workers": [],
         "herdr_dir": "",
+        "disabled_providers": [],
+        "archived_freepool": [],
         "llama_swap": None,
         "bifrost": None,
     }
@@ -38,12 +40,20 @@ def load_local_hosts_config(config_path: Path | None) -> dict[str, Any]:
         raw = json.loads(config_path.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
             return default_cfg
+        def ids(key):
+            values = raw.get(key)
+            if not isinstance(values, list):
+                return []
+            return [v.strip().lower() for v in values if isinstance(v, str) and v.strip()]
+
         ollama_raw = raw["ollama_url"] if "ollama_url" in raw else default_cfg["ollama_url"]
         return {
             "ollama_url": str(ollama_raw or "").strip().rstrip("/"),
             "local_servers": list(raw.get("local_servers") or []),
             "passive_workers": list(raw.get("passive_workers") or []),
             "herdr_dir": str(raw.get("herdr_dir") or "").strip(),
+            "disabled_providers": ids("disabled_providers"),
+            "archived_freepool": ids("archived_freepool"),
             "llama_swap": raw.get("llama_swap") if isinstance(raw.get("llama_swap"), dict) else None,
             "bifrost": raw.get("bifrost") if isinstance(raw.get("bifrost"), dict) else None,
         }

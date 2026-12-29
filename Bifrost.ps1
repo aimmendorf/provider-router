@@ -169,7 +169,10 @@ try {
         }
         'metrics' {
             Use-GatewayAuth
-            $result = Invoke-Bootstrap @('scrape-metrics','--base-url',$base)
+            $raw = (& $Python -B $cli scrape-metrics --base-url $base) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw 'Bifrost metrics bootstrap failed' }
+            if ($Json) { return $raw }
+            $result = ($raw -replace '([,{]\s*)""(?=\s*:)', '$1"_unlabeled"') | ConvertFrom-Json
         }
         'provision' {
             [void](Invoke-Bootstrap @('validate-spec','--spec',$Spec))

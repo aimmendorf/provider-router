@@ -94,7 +94,14 @@ def read_eval_summary(history_db: Path) -> dict[str, Any]:
     return {"by_pool": by_pool, "totals": totals}
 
 
-def _scorecard_badges(path: Path) -> dict[tuple[str, str], tuple[str, float]]:
+def _ledger_provider(provider: str) -> str:
+    base = provider.removesuffix("-free")
+    if base in FREEPOOL_META:
+        return base
+    return {"agy-acp": "agy", "local-llama-swap": "local-main"}.get(provider, provider)
+
+
+def _scorecard_badges(path: Path) -> dict[tuple[str, str], tuple[str, float, int, bool, str | None]]:
     try:
         card = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, RecursionError):
@@ -111,8 +118,10 @@ def _scorecard_badges(path: Path) -> dict[tuple[str, str], tuple[str, float]]:
         if (not isinstance(provider, str) or not isinstance(model, str) or not model
                 or grade not in ("S", "A", "B", "C", "Drop") or type(cap) not in (int, float) or not 0 <= cap <= 100):
             continue
-        pool = "local-main" if provider == "local-llama-swap" else provider.removesuffix("-free")
-        badges[pool, model] = (grade, float(cap))
+        classes = entry.get("classes")
+        counts = classes.values() if isinstance(classes, dict) else ()
+        cases = sum(_safe_int(c.get("total")) for c in counts if isinstance(c, dict))
+        badges[_ledger_provider(provider), model] = (grade, float(cap), cases, 0 < cases <= 6, entry.get("utc"))
     return badges
 
 
@@ -140,6 +149,7 @@ def build_model_performance(
         return prov
 
     def slot(prov: str, model: str) -> dict[str, Any]:
+        prov = _ledger_provider(prov)
         return by_key.setdefault(
             (prov, model),
             {
@@ -181,7 +191,7 @@ def build_model_performance(
     for row in run_rows or ():
         route, tier = _route(row)
         s = slot(route, row['model'] or 'unknown')
-        s['tier'] = tier
+        s['tier'] = 'free' if s['provider'] in FREEPOOL_META else tier
         if row['teammate']:
             s['roles'].add(row['teammate'])
         total = _safe_int(row['tokens_total'])
@@ -284,7 +294,7 @@ def build_model_performance(
             pass
 
     for g in _read_eval_jsonl_rows(eval_jsonl_file):
-        prov = str(g.get("provider") or "")
+        prov = _ledger_provider(str(g.get("provider") or ""))
         req = str(g.get("requested") or "").strip()
         act = str(g.get("actual") or "").strip()
         m = act or req
@@ -322,7 +332,7 @@ def build_model_performance(
     badges = _scorecard_badges(scorecard_file or data_dir / "evals/scorecard.json")
     out_rows: list[dict[str, Any]] = []
     for s in by_key.values():
-        grade, cap = badges.get((s["provider"], s["model"]), (None, None))
+        grade, cap, cases, quick, utc = badges.get((s["provider"], s["model"]), (None,) * 5)
         graded = s["work_acc"] + s["work_part"] + s["work_rej"]
         acc_rate = round((s["work_acc"] / graded) * 100.0, 1) if graded > 0 else None
         all_ms = s["work_ms"] + s["quiz_ms"] + s["ping_ms"]
@@ -344,12 +354,11 @@ def build_model_performance(
 
         out_rows.append(
             {
-                "provider": s["provider"],
-                "model": s["model"],
+                "provider": s["provider"], "model": s["model"],
                 "tier": s["tier"],
                 "pool": s["pool"],
-                "eval_tier": grade,
-                "eval_cap_pct": cap,
+                "eval_tier": grade, "eval_cap_pct": cap,
+                "eval_cases": cases, "eval_quick": quick, "eval_utc": utc,
                 "roles": sorted(s["roles"]),
                 "work": {
                     "accepted": s["work_acc"],
