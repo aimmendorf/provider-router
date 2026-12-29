@@ -239,7 +239,7 @@ pub fn start(addr: SocketAddr, dir: PathBuf) -> (Sender<ClientCommand>, mpsc::Re
     let events = tx.clone();
     let cache_dir = dir.clone();
     thread::spawn(move || {
-        let mut hours = 24;
+        let mut hours = 168;
         for c in commands {
             let result = match c {
                 SetHistoryHours(_) | Sync => {

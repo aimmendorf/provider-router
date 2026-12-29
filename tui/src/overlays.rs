@@ -58,6 +58,7 @@ enum Action {
 use Action::*;
 const ACTIONS: &[(&str, Action)] = &[
     ("Force Full Refresh", Key('r')),
+    ("Cycle Background / Motion FX", Key('x')),
     ("Toggle GPU Gaming Lock", Key('g')),
     ("Unload All Local Models", Key('u')),
     ("Cycle Burn Horizon 6h / 24h / 7d", Key('t')),
@@ -152,7 +153,7 @@ pub fn handle(app: &mut App, key: KeyEvent, tx: &Sender<ClientCommand>) -> bool 
 
 const HELP: &[(&str, &str)] = &[
     ("1–4 / Tab", "Jump to tab / next tab"),
-    ("← → / h l", "Focus pane • or click its card"),
+    ("← → / h l", "Focus pane • or click its contents"),
     ("↑ ↓ / k j", "Select row • or use wheel"),
     ("/", "Filter tabs 2–4 • Enter keeps query"),
     ("Ctrl+P / :", "Commands • ↑ ↓ select • Enter runs"),
@@ -160,6 +161,7 @@ const HELP: &[(&str, &str)] = &[
     ("T", "Burn horizon 6h → 24h → 7d"),
     ("R / G / U", "Refresh / gaming lock / unload all"),
     ("B / Shift+L", "Open Bifrost / llama-swap"),
+    ("X", "Cycle background / motion FX"),
     ("?", "Toggle this help"),
     ("Esc / Q", "Close, clear filter, then quit / quit"),
 ];
@@ -172,7 +174,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let (title, height) = if app.help_open {
         ("Help", 14)
     } else {
-        ("Command Palette", 19)
+        ("Command Palette", 20)
     };
     let width = 60;
     let popup = Rect::new(
@@ -182,7 +184,9 @@ pub fn draw(f: &mut Frame, app: &App) {
         height,
     );
     f.render_widget(Clear, popup);
-    let area = card(f, popup, title, true);
+    let overlay_block = crate::theme::overlay_block(title, true);
+    let area = overlay_block.inner(popup);
+    f.render_widget(overlay_block, popup);
     if app.help_open {
         for (i, (keys, desc)) in HELP.iter().enumerate() {
             let line = Line::from(vec![format!(" {keys:14}").fg(CYAN), (*desc).fg(TEXT)]);
@@ -204,7 +208,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
         f.render_widget(
             " ↑↓ Select    Enter Run    Esc Close".fg(MUTED),
-            row(area, 16),
+            row(area, 17),
         );
     }
 }

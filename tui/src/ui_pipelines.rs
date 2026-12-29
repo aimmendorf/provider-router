@@ -1,210 +1,134 @@
 use crate::{
-    app::{pipelines, App},
+    app::{pipelines, App, Run},
+    charts::render_dual_activity_waveform,
+    fx::braille_spinner,
     model::*,
     theme::*,
     widgets::*,
 };
 use ratatui::prelude::*;
-use std::collections::HashMap;
 
-pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
-    let (feed, banner) = pipelines(&app.snap);
-    let color = match banner.as_str() {
-        "CLEAN" => TEAL,
-        "Repo unknown" => AMBER,
-        _ => CORAL,
+pub fn draw(f: &mut Frame, a: Rect, app: &mut App) {
+    let (runs, banner) = pipelines(&app.snap);
+    let sec = app.motion.sec();
+    let [pulse, body] = divide(f, a, false, (a.height / 4).max(5));
+    let wave = section(f, pulse, "DUAL-ENGINE EXECUTION PULSE", true);
+    let owners = |hermes: bool, source: &Value| {
+        let mut names: Vec<_> = rows(&source["active_projects"]).iter().map(text).collect();
+        names.extend(runs.iter().filter(|r| r.hermes == hermes && r.status == "RUNNING").map(|r| r.repo));
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() {
+            "—".to_string()
+        } else {
+            names.join(", ")
+        }
     };
-    let owner = Line::from(vec![
-        " One-Owner-Per-Repo  ".bold(),
-        pill(banner, BG, color),
-        filter_pill(app),
-    ]);
-    f.render_widget(owner, row(area, 0));
-    let t = &app.snap.teammates;
-    let h = &app.snap.herdr;
-    let total = |v: &Value, k: &str| scalar(v["totals"].get(k).unwrap_or(&v[k]));
-    let totals = Line::from(vec![
-        format!(
-            " Hermes {} · {} live {} ok {} fail {}t",
-            total(t, "total"),
-            total(t, "running"),
-            total(t, "succeeded"),
-            total(t, "failed"),
-            fmt_tokens(&t["totals"]["tokens_total"])
-        )
-        .fg(CYAN),
-        format!(
-            "  Herdr {} · {} live {} verified {} open",
-            total(h, "total"),
-            total(h, "active"),
-            total(h, "verified"),
-            total(h, "open")
-        )
-        .fg(VIOLET),
-    ]);
-    f.render_widget(totals, row(area, 1));
-    app.panes = split(below(area, 2));
-    let q = app.search.to_lowercase();
-    let left = card(f, app.panes[0], "Hermes Teammates", app.pane == 0);
-    let body = roles(f, left, t, &q);
-    let runs = combined(t, &q).iter().map(hermes).collect();
-    records(f, body, &mut app.scroll[2], runs);
-
-    let right = card(
-        f,
-        app.panes[1],
-        "Herdr-HQ · Air-Gapped Codex",
-        app.pane == 1,
-    );
-    if h["available"] != true {
-        f.render_widget(
-            " herdr_dir not configured in local-hosts.json".fg(MUTED),
-            row(right, 0),
-        );
-        return;
-    }
-    let projects = rows(&h["active_projects"])
-        .iter()
-        .map(text)
-        .map(|p| {
-            let repo = p
-                .trim_end_matches(['/', '\\'])
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or_default();
-            let conflict = feed
-                .iter()
-                .any(|r| r.hermes && r.status == "RUNNING" && r.repo.eq_ignore_ascii_case(repo));
-            pill(p, BG, if conflict { CORAL } else { VIOLET })
-        })
-        .collect::<Vec<_>>();
-    f.render_widget(Line::from(projects), row(right, 0));
-    let runs = combined(h, &q).iter().map(herdr).collect();
-    records(f, below(right, 1), &mut app.right_scroll[2], runs);
-}
-
-fn roles(f: &mut Frame, a: Rect, t: &Value, q: &str) -> Rect {
-    let roles = t["by_teammate"]
-        .as_array()
-        .map_or_else(|| rows(&t["by_role"]), Vec::as_slice);
-    let limit = (a.height / 3).min(a.height.saturating_sub(4));
+    let clean = banner == "CLEAN";
+    let label = if clean { "AIR-GAP CLEAN" } else { &banner };
+    let color = if clean {
+        TEAL
+    } else if banner.contains("CONFLICT") {
+        mix_rgb(CORAL, TEXT, 0.2 + 0.2 * (sec * 5.).sin())
+    } else {
+        AMBER
+    };
+    let n = usize::from(a.width.saturating_sub(46)) / 2;
     f.render_widget(
-        " By Role       Route     Runs  OK/Fail  Tokens   Avg".fg(CYAN),
-        row(a, 0),
-    );
-    let mut i = 1;
-    for v in roles
-        .iter()
-        .filter(|v| matches_fields(v, q, &["teammate", "role", "route"]))
-        .take(limit as usize)
-    {
-        let line = format!(
-            " {:<13.13} {:<9.9} {:>4} {:>3}/{:<3} {:>7} {:>5}s",
-            scalar(v.get("teammate").unwrap_or(&v["role"])),
-            scalar(&v["route"]),
-            scalar(&v["runs"]),
-            scalar(&v["succeeded"]),
-            scalar(&v["failed"]),
-            fmt_tokens(&v["tokens_total"]),
-            decimal(&v["avg_duration_s"], 0)
-        );
-        f.render_widget(line, row(a, i));
-        i += 1;
-    }
-    f.render_widget(" Recent & Active Runs".fg(CYAN), row(a, i));
-    below(a, i + 1)
-}
-
-// The active feed is sparse; retain recent metadata when a run appears in both.
-fn combined(source: &Value, q: &str) -> Vec<Value> {
-    let recent = source["recent_runs"]
-        .as_array()
-        .map_or_else(|| rows(&source["recent"]), Vec::as_slice);
-    let mut ids = HashMap::new();
-    let mut out = Vec::new();
-    for v in rows(&source["active_runs"]).iter().chain(recent) {
-        let id = text(&v["run_id"]);
-        if !id.is_empty() {
-            if let Some(&index) = ids.get(id) {
-                let active: &mut Value = &mut out[index];
-                if let (Some(dst), Some(src)) = (active.as_object_mut(), v.as_object()) {
-                    for (k, val) in src {
-                        dst.entry(k).or_insert_with(|| val.clone());
-                    }
-                }
-                continue;
-            }
-            ids.insert(id, out.len());
-        }
-        out.push(v.clone());
-    }
-    for v in out.iter_mut().take(rows(&source["active_runs"]).len()) {
-        if let Some(obj) = v.as_object_mut() {
-            obj.entry("status").or_insert("running".into());
-        }
-    }
-    out.retain(|v| {
-        v.as_object()
-            .is_some_and(|o| o.values().any(|x| scalar(x).to_lowercase().contains(q)))
-    });
-    out
-}
-
-fn status(v: &Value) -> Span<'static> {
-    let label = ["display_status", "phase", "status"]
-        .iter()
-        .map(|k| text(&v[*k]))
-        .find(|s| !s.is_empty())
-        .unwrap_or("--");
-    let color = match label.to_lowercase().as_str() {
-        "failed" | "error" => CORAL,
-        "succeeded" | "verified" => EMERALD,
-        "running" | "active" | "building" => CYAN,
-        _ => AMBER,
-    };
-    pill(label, BG, color)
-}
-
-fn time(v: &Value) -> &str {
-    ["updated_utc", "created_utc", "started_utc"]
-        .iter()
-        .find_map(|k| text(&v[*k]).get(11..16))
-        .unwrap_or("--:--")
-}
-
-fn hermes(v: &Value) -> [Line<'static>; 2] {
-    let duration = v.get("elapsed_s").unwrap_or(&v["duration_s"]);
-    let title = format!(" {} · {}", scalar(&v["teammate"]), scalar(&v["model"]));
-    let body = format!(
-        "  {}  {}t  {}s  {}",
-        scalar(&v["route"]),
-        fmt_tokens(&v["tokens_total"]),
-        decimal(duration, 0),
-        time(v)
-    );
-    [
-        Line::from(vec![status(v), title.bold()]),
-        Line::from(body).fg(MUTED),
-    ]
-}
-
-fn herdr(v: &Value) -> [Line<'static>; 2] {
-    let id = format!(" {:.10} ", scalar(&v["run_id"]));
-    let delta = v["net_lines"]
-        .as_i64()
-        .map_or_else(|| "--".into(), |n| format!("{n:+}L"));
-    let body = format!(
-        "  {}  {delta}  {} findings  {}",
-        scalar(&v["verdict"]),
-        scalar(&v["findings_count"]),
-        time(v)
-    );
-    [
         Line::from(vec![
-            id.fg(MUTED),
-            status(v),
-            format!(" {}", scalar(&v["project"])).bold(),
+            format!(" HERMES OWNS: {:.n$}", owners(true, &app.snap.teammates)).fg(CYAN),
+            format!(" ── [{label}] ── ").fg(color).bold(),
+            format!("HERDR OWNS: {:.n$}", owners(false, &app.snap.herdr)).fg(VIOLET),
         ]),
-        Line::from(body).fg(TEXT),
-    ]
+        row(wave, 0),
+    );
+    render_dual_activity_waveform(f, below(wave, 1), &runs, sec);
+    let [left, right] = split(f, body, 50, body.height / 2);
+    app.panes = [left, right];
+    let left = section(f, left, "HERMES TEAMMATES · CYAN ENGINE", app.pane == 0);
+    let right = section(f, right, "HERDR-HQ · AIR-GAPPED CODEX · VIOLET ENGINE", app.pane == 1);
+    let t = &app.snap.teammates;
+    let roles = t.get("by_teammate").unwrap_or(&t["by_role"]);
+    let entries: Vec<_> = roles
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.as_str(), v))
+        .chain(rows(roles).iter().map(|v| (text(v.get("teammate").unwrap_or(&v["role"])), v)))
+        .collect();
+    let total = entries.iter().filter_map(|(_, v)| v["tokens_total"].as_f64()).sum::<f64>().max(1.);
+    f.render_widget(" BY ROLE                  OK/Fail   Tokens".fg(MUTED), row(left, 0));
+    let mut y = 1;
+    for (name, v) in entries {
+        if y >= left.height / 2 || !name.to_lowercase().contains(&app.search.to_lowercase()) {
+            continue;
+        }
+        let tokens = &v["tokens_total"];
+        let mut spans = vec![format!(" {name:<14.14} ").fg(CYAN)];
+        spans.extend(mini(tokens.as_f64().map(|x| 100. * x / total), 9, EMERALD));
+        spans.push(
+            format!(" {:>3}/{:<4} {}", scalar(&v["succeeded"]), scalar(&v["failed"]), fmt_tokens(tokens)).fg(TEXT),
+        );
+        f.render_widget(Line::from(spans), row(left, y));
+        y += 1;
+    }
+    let ledger = section(f, below(left, y), "RECENT & ACTIVE RUNS", app.pane == 0);
+    let visible = |r: &&Run<'_>| {
+        matches_fields(
+            r.raw,
+            &["repo", "project", "phase", "status", "teammate", "model", "route", "verdict", "source_root"],
+            &app.search,
+        )
+    };
+    let items = runs
+        .iter()
+        .filter(visible)
+        .filter(|r| r.hermes)
+        .map(|r| {
+            let (badge, c) = match r.status {
+                "RUNNING" => (format!("{} [ACTIVE]", braille_spinner(sec)), CYAN),
+                "VERIFIED" => ("✓ [VERIFIED]".into(), EMERALD),
+                "FAILED" => ("✕ [FAILED]".into(), CORAL),
+                _ => ("○ [OPEN]".into(), MUTED),
+            };
+            [Line::from(vec![
+                format!(" {badge:<12} ").fg(c),
+                format!("{:<10.10} {:<10.10} {} {}", r.role, r.repo, r.amount, text(&r.raw["model"])).fg(TEXT),
+            ])]
+        })
+        .collect();
+    records(f, ledger, &mut app.scroll[2], items);
+    let h: Vec<_> = runs.iter().filter(visible).filter(|r| !r.hermes).collect();
+    let pos = &mut app.right_scroll[2];
+    *pos = (*pos).min(h.len().saturating_sub(1));
+    let phase = h.get(*pos).map(|r| text(&r.raw["phase"])).unwrap_or_default();
+    let stage = ["building", "testing", "reviewing", "awaiting_hq"].iter().position(|&p| p == phase);
+    let mut track = Vec::new();
+    for (i, name) in ["BUILD", "TEST", "BLIND REVIEW", "AWAITING HQ"].iter().enumerate() {
+        if i > 0 {
+            track.push(if right.width >= 54 { " ──▸ " } else { " ▸ " }.fg(MUTED));
+        }
+        let (mark, c) = match stage {
+            Some(s) if i < s => ('✓', EMERALD),
+            Some(s) if i == s => ('◉', VIOLET),
+            _ => ('○', MUTED),
+        };
+        track.push(format!("{mark} {name}").fg(c));
+    }
+    f.render_widget(Line::from(track), row(right, 0));
+    let ledger = section(f, below(right, 1), "RUN LEDGER", app.pane == 1);
+    let peak = h.iter().filter_map(|r| r.raw["net_lines"].as_f64()).map(f64::abs).fold(1., f64::max);
+    let items = h
+        .iter()
+        .map(|r| {
+            let loc = r.raw["net_lines"].as_f64();
+            let color = if loc.unwrap_or_default() < 0. { VIOLET } else { EMERALD };
+            let mut spans = vec![format!(" {:<12.12} ", r.repo).fg(TEXT), format!("{:>7} ", r.amount).fg(color)];
+            spans.extend(mini(loc.map(|n| n.abs() * 100. / peak), 6, color));
+            let time = r.time.get(11..16).unwrap_or("—");
+            spans.push(format!(" [{}f] {time} {}", scalar(&r.raw["findings_count"]), r.status).fg(MUTED));
+            [Line::from(spans)]
+        })
+        .collect();
+    records(f, ledger, pos, items);
 }

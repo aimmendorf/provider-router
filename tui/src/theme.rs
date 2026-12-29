@@ -4,7 +4,28 @@ use ratatui::{
     widgets::{Block, BorderType},
 };
 use Color::Rgb;
-pub const BG: Color = Rgb(14, 17, 23);
+pub const BG: Color = Rgb(9, 13, 20);
+pub const HAIRLINE: Color = Rgb(30, 41, 59);
+pub const ROW_SEL: Color = Rgb(22, 32, 46);
+
+pub fn provider_color(name: &str) -> Color {
+    let name = name.to_lowercase();
+    for (tag, color) in [("ultra", GOLD), ("codex", EMERALD), ("cla", VIOLET),
+        ("anthropic", VIOLET), ("crit", CORAL), ("alert", CORAL), ("over", AMBER), ("quick", AMBER)] {
+        if name.contains(tag) { return color; }
+    }
+    CYAN
+}
+
+pub fn mix_rgb(a: Color, b: Color, t: f64) -> Color {
+    let blend = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t.clamp(0., 1.)).round() as u8;
+    match (a, b) {
+        (Rgb(r,g,b), Rgb(x,y,z)) => Rgb(blend(r,x), blend(g,y), blend(b,z)),
+        _ => b,
+    }
+}
+
+pub fn hue_track(c: Color) -> Color { mix_rgb(BG, c, 0.2) }
 pub const SURFACE: Color = Rgb(21, 27, 35);
 pub const SURFACE_ALT: Color = Rgb(28, 36, 48);
 pub const BORDER: Color = Rgb(44, 54, 72);
@@ -41,7 +62,7 @@ pub fn pace_badge(status: &str) -> Span<'static> {
     };
     pill(label, c, SURFACE_ALT)
 }
-pub fn card_block(title: impl Into<String>, focused: bool) -> Block<'static> {
+pub fn overlay_block(title: impl Into<String>, focused: bool) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .bg(SURFACE)

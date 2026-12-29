@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub struct App {
+    pub motion: crate::fx::MotionState,
     pub snap: Snapshot,
     pub history: HistoryResponse,
     pub state: ConnectionState,
@@ -40,7 +41,8 @@ impl Default for App {
             history: HistoryResponse::default(),
             state: ConnectionState::Reconnecting("Connecting".into()),
             received: Instant::now(),
-            hours: 24,
+            motion: Default::default(),
+            hours: 168,
             tab: 0,
             search: String::new(),
             search_mode: false,
@@ -71,6 +73,7 @@ impl App {
             Msg::Snapshot(s) => {
                 let old = self.snap.paid.get(self.pool);
                 self.pool = old.and_then(|p| s.paid.iter().position(|x| x.pool == p.pool)).unwrap_or(0);
+                self.motion.ingest(&s);
                 self.snap = *s;
                 self.received = Instant::now();
             }
@@ -111,10 +114,12 @@ impl App {
                     let pos = Position::new(m.column, m.row);
                     if let Some(i) = self.tabs.iter().position(|r| r.contains(pos)) {
                         self.switch_tab(i)
+                    } else if let Some((_, i)) = self.pools.iter().find(|(r, _)| self.tab == 0 && r.contains(pos)) {
+                        self.pane = 0;
+                        self.motion.curve_reset = Instant::now();
+                        self.pool = *i
                     } else if let Some(i) = self.panes.iter().position(|r| r.contains(pos)) {
                         self.pane = i
-                    } else if let Some((_, i)) = self.pools.iter().find(|(r, _)| r.contains(pos)) {
-                        self.pool = *i
                     }
                     return;
                 }
@@ -125,6 +130,7 @@ impl App {
         self.shortcut(code, tx);
     }
     fn switch_tab(&mut self, tab: usize) {
+        self.motion.tab_sweep = Some(Instant::now());
         self.tab = tab;
         self.pane = usize::from(tab == 3);
         if tab == 0 {
@@ -149,6 +155,11 @@ impl App {
             }
             K::Char('a') => {
                 self.show_archived = !self.show_archived;
+                return;
+            }
+            K::Char('x') => {
+                self.motion.bg_mode = self.motion.bg_mode.next();
+                self.notice(format!("BG/FX · {:?}", self.motion.bg_mode));
                 return;
             }
             K::Char('m') => {
@@ -186,10 +197,12 @@ impl App {
                 return;
             }
             K::Up | K::Char('k') => {
+                self.motion.curve_reset = Instant::now();
                 self.pool = (self.pool + n - 1) % n;
                 return;
             }
             K::Down | K::Char('j') => {
+                self.motion.curve_reset = Instant::now();
                 self.pool = (self.pool + 1) % n;
                 return;
             }
@@ -217,6 +230,7 @@ impl App {
 }
 
 pub struct Run<'a> {
+    pub raw: &'a Value,
     pub hermes: bool,
     pub repo: &'a str,
     pub role: &'a str,
@@ -268,11 +282,12 @@ pub fn pipelines(s: &Snapshot) -> (Vec<Run<'_>>, String) {
                     }
                 };
                 let amount = if hermes {
-                    v["tokens_total"].as_i64().map(|n| format!("{n}t"))
+                    v["tokens_total"].as_f64().map(|_| crate::widgets::fmt_tokens(&v["tokens_total"]))
                 } else {
                     v["net_lines"].as_i64().map(|n| format!("{n:+}L"))
                 };
                 feed.push(Run {
+                    raw: v,
                     hermes,
                     repo,
                     role: if hermes { field("teammate") } else { field("phase") },

@@ -1,4 +1,8 @@
 mod app;
+mod charts;
+mod fx;
+#[cfg(test)]
+mod visual_tests;
 mod client;
 pub mod model;
 mod overlays;
@@ -38,10 +42,13 @@ fn fixture(raw: &[u8]) -> io::Result<App> {
     let snap = serde_json::from_value(data).map_err(|_| io::ErrorKind::InvalidData)?;
     let hours = match history.hours as u32 {
         6 => 6,
-        168 => 168,
-        _ => 24,
+        24 => 24,
+        _ => 168,
     };
-    Ok(App { snap, history, hours, state: model::ConnectionState::CachedOffline, ..Default::default() })
+    let mut app = App { snap, history, hours, state: model::ConnectionState::CachedOffline, ..Default::default() };
+    app.motion.ingest(&app.snap);
+    app.tick();
+    Ok(app)
 }
 fn screen(app: &mut App, w: u16, h: u16) -> io::Result<String> {
     let mut term = Terminal::new(TestBackend::new(w, h))?;
@@ -109,6 +116,7 @@ fn run() -> io::Result<()> {
     let (tx, rx) = client::start(addr, dir);
     let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut app = App::default();
+    app.motion.fx_enabled = true;
     if let Ok(msg) = rx.recv_timeout(Duration::from_millis(4)) {
         app.update(msg)
     }
@@ -120,12 +128,13 @@ fn run() -> io::Result<()> {
             app.update(msg);
             dirty = true
         }
-        if dirty || last.elapsed() >= Duration::from_millis(150) {
+        let frame = Duration::from_millis(if app.motion.on() { 33 } else { 200 });
+        if dirty || last.elapsed() >= frame {
+            app.tick();
             term.draw(|f| ui_cockpit::draw(f, &mut app))?;
             dirty = false;
             last = Instant::now()
         }
-        let frame = Duration::from_nanos(1_000_000_000 / 60);
         while !app.quit && start.elapsed() < frame && event::poll(frame.saturating_sub(start.elapsed()))? {
             app.input(event::read()?, &tx);
             dirty = true;
@@ -153,7 +162,7 @@ mod tests {
         let mut a = fixture(RICH).unwrap();
         for (w, h) in [(120, 36), (88, 26)] {
             for (tab, labels) in [
-                vec!["Paid Subscriptions", "Unified Pipelines"],
+                vec!["WEEKLY QUOTA HERO LIST", "UNIFIED PIPELINES"],
                 vec!["Orion", "[W]", "Wait", "[S]", "18c", "6c quick"],
                 vec!["CLEAN", "Writer", "beta", "+23L"],
                 vec!["Bundle", "181.4M/wk", "HIGH", "mo/4.35"],
@@ -217,11 +226,11 @@ mod tests {
             let s = screen(&mut app, w, h).unwrap();
             for label in [
                 "PROVIDER ROUTER",
-                "Paid Subscriptions",
+                "WEEKLY QUOTA HERO LIST",
                 "Codex",
-                "Burn Curve",
-                "Gateway",
-                "Unified Pipelines",
+                "BURN TRAJECTORY",
+                "ROUTING CONDUIT",
+                "UNIFIED PIPELINES",
                 "[HERMES]",
                 "[HERDR]",
                 "503 LOCK",
@@ -233,8 +242,8 @@ mod tests {
             }
             assert!(s.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)), "{s}");
             let (tx, _) = std::sync::mpsc::channel();
-            for (c, label) in [('2', "FreePool Providers"), ('3', "Hermes Teammates"),
-                               ('4', "Calibration Matrix"), ('1', "Paid Subscriptions")] {
+            for (c, label) in [('2', "FREEPOOL FLEET"), ('3', "HERMES TEAMMATES"),
+                               ('4', "CALIBRATION MATRIX"), ('1', "WEEKLY QUOTA")] {
                 app.input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)), &tx);
                 assert!(screen(&mut app, w, h).unwrap().contains(label), "missing {label}")
             }
@@ -290,7 +299,7 @@ mod tests {
                 } else {
                     write!(stream, "HTTP/1.1 200 OK\r\n\r\n{body}").unwrap()
                 }
-                for h in if pass == 0 { vec![24, 6] } else { vec![6] } {
+                for h in if pass == 0 { vec![168, 6] } else { vec![6] } {
                     let mut history = accept(&format!("/api/history?hours={h}&max_points=120"));
                     write!(history, "HTTP/1.1 200 OK\r\n\r\n{{\"hours\":{h}}}").unwrap()
                 }
@@ -305,7 +314,7 @@ mod tests {
             while !(fast && history && offline) {
                 match next() {
                     E::Snapshot(_) => fast = true,
-                    E::History(h) if h.hours == 24. => tx.send(C::SetHistoryHours(6)).unwrap(),
+                    E::History(h) if h.hours == 168. => tx.send(C::SetHistoryHours(6)).unwrap(),
                     E::History(h) if h.hours == 6. => history = true,
                     E::Status(State::Reconnecting(_)) => offline = true,
                     _ => panic!("unexpected event on pass {pass}"),

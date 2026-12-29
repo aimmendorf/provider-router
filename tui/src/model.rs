@@ -141,8 +141,18 @@ impl PaidPool {
     pub fn name(&self) -> &str {
         self.title.as_deref().filter(|s| !s.is_empty()).unwrap_or(&self.pool)
     }
+    fn fresh(&self, window: &str) -> Option<&Bucket> {
+        self.buckets.iter().find(|b| b.window == window && b.stale != Some(true))
+    }
+    pub fn hero_bucket(&self) -> Option<&Bucket> {
+        ["weekly", "monthly", "5h"].into_iter().find_map(|w| self.fresh(w))
+    }
+    pub fn burst_5h(&self) -> Option<&Bucket> {
+        self.fresh("weekly")?;
+        self.fresh("5h")
+    }
     pub fn primary(&self) -> Option<&Bucket> {
-        self.buckets.iter().filter(|b| b.stale != Some(true)).min_by_key(|b| b.window != "5h")
+        self.hero_bucket()
     }
     pub fn eq(&self) -> Option<f64> {
         rows(&self.calibrations).iter().find_map(|v| v["remaining_est"]["usable_now"]["eq"].as_f64())
