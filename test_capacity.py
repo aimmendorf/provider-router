@@ -53,6 +53,10 @@ class Capacity(unittest.TestCase):
             "5h_reset": None,
         }
         self.assertTrue(complete([row, dict(row, pool="B")]))
+        weekly = dict(row, pool="openai-codex", **{"5h": None})
+        self.assertTrue(complete([row, weekly]))
+        self.assertFalse(complete([row, dict(weekly, pool="agy:B")]))
+        self.assertFalse(complete([row, dict(weekly, weekly_reset=None)]))
         for missing in [
             dict(row, pool="B", **{"5h": 99}),
             dict(row, pool="B", weekly=None),

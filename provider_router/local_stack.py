@@ -28,6 +28,7 @@ def load_local_hosts_config(config_path: Path | None) -> dict[str, Any]:
             }
         ],
         "passive_workers": [],
+        "herdr_dir": "",
         "llama_swap": None,
         "bifrost": None,
     }
@@ -42,6 +43,7 @@ def load_local_hosts_config(config_path: Path | None) -> dict[str, Any]:
             "ollama_url": str(ollama_raw or "").strip().rstrip("/"),
             "local_servers": list(raw.get("local_servers") or []),
             "passive_workers": list(raw.get("passive_workers") or []),
+            "herdr_dir": str(raw.get("herdr_dir") or "").strip(),
             "llama_swap": raw.get("llama_swap") if isinstance(raw.get("llama_swap"), dict) else None,
             "bifrost": raw.get("bifrost") if isinstance(raw.get("bifrost"), dict) else None,
         }

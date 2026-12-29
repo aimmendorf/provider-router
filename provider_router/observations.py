@@ -7,6 +7,18 @@ from typing import Any
 from .timeutil import iso_utc, parse_dt
 
 
+def _plan_changed(con, pool, plan):
+    """Never pair counters across a subscription change, even with identical reset dates."""
+    key = f"live_plan:{pool}"
+    previous = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    if previous == (plan,):
+        return False
+    con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, plan))
+    if previous:
+        con.execute("DELETE FROM token_watermarks WHERE pool=?", (pool,))
+    return bool(previous)
+
+
 def record_live_observations(
     con: sqlite3.Connection,
     paid_pools: list[dict[str, Any]],
@@ -15,7 +27,7 @@ def record_live_observations(
 ) -> None:
     ts = iso_utc(now) or ""
     assert ts
-
+    plans = {p["pool"]: str(p.get("plan") or "").strip().lower() for p in paid_pools}
     # Load previous latest snapshot per (pool, window) BEFORE inserting current
     prev_snaps: dict[tuple[str, str], tuple[float, str | None, str]] = {}
     for pool, win, rem, rst, pts in con.execute(
@@ -36,6 +48,7 @@ def record_live_observations(
     cur_resets: dict[tuple[str, str], str | None] = {}
     for p in paid_pools:
         pool = p["pool"]
+        changed = p.get("buckets") and _plan_changed(con, pool, plans[pool])
         prov = p["provider"]
         src = p.get("source", "live")
         cur_by_win: dict[str, dict[str, Any]] = {}
@@ -47,8 +60,7 @@ def record_live_observations(
             rst = b.get("reset_utc")
             cur_by_win[win] = b
             cur_resets[(pool, win)] = rst
-            prev = prev_snaps.get((pool, win))
-            # Insert snapshot only if timestamp advanced or value changed
+            prev = None if changed else prev_snaps.get((pool, win))
             con.execute(
                 """
                 INSERT INTO poll_snapshots (ts_utc, provider, pool, window, remaining_pct, reset_utc, source)
@@ -69,10 +81,10 @@ def record_live_observations(
             con.execute(
                 """
                 INSERT OR IGNORE INTO coupling_samples
-                (source_key, ts_utc, pool, delta_5h, delta_wk, source)
-                VALUES (?, ?, ?, ?, ?, 'live_poll')
+                (source_key, ts_utc, pool, delta_5h, delta_wk, source, plan_tag)
+                VALUES (?, ?, ?, ?, ?, 'live_poll', ?)
                 """,
-                (f"live_couple:{pool}:{ts}", ts, pool, d5, dw),
+                (f"live_couple:{pool}:{ts}", ts, pool, d5, dw, plans[pool]),
             )
 
     # Prune poll_snapshots & external_burn_events older than 7 days to keep DB compact
@@ -239,8 +251,8 @@ def record_live_observations(
                 INSERT OR IGNORE INTO token_cal_samples
                 (source_key, ts_utc, pool, model_hint, window, delta_pct,
                  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                 reasoning_tokens, total_tokens, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live_auto_pair')
+                 reasoning_tokens, total_tokens, source, plan_tag)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live_auto_pair', ?)
                 """,
                 (
                     f"live_cal:{pool}:{dom_fam}:{win}:{ts}",
@@ -254,7 +266,7 @@ def record_live_observations(
                     dom_dt["cache_read_tokens"],
                     dom_dt["cache_write_tokens"],
                     dom_dt["reasoning_tokens"],
-                    dom_dt["total_tokens"],
+                    dom_dt["total_tokens"], plans[pool],
                 ),
             )
 

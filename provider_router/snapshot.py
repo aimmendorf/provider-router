@@ -32,8 +32,9 @@ from .local_stack import (
 )
 from .observations import compute_burn_rates, record_live_observations
 from .pollers import poll_agy, poll_hermes_provider, resolve_exe
+from .herdr import herdr_rollout_dirs, read_herdr_state
 from .teammates import (
-    DEFAULT_HERMES_DBS, _agy_totals, _run_rows, _run_summary, read_hermes_token_totals,
+    DEFAULT_HERMES_DBS, _paid_teammate_totals, _run_rows, _run_summary, read_hermes_token_totals,
 )
 from .timeutil import (
     DEFAULT_CODEX_DIR, DEFAULT_DATA_DIR, DEFAULT_DB_PATH, DEFAULT_FREEPOOL_DIR, DEFAULT_HISTORY_DB,
@@ -67,6 +68,7 @@ def build_bridge_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
             routes["free_aliases"] = gw["configured_routes"]["free_aliases"]
     swap = next((s for s in snap.get("local", []) if s.get("id") == "local-llama-swap"), {})
     team = snap.get("teammates") or {}
+    hq = snap.get("herdr") or {}
     totals = team.get("totals", {})
     status = swap.get("status", "unconfigured")
     return dict(schema_version=1, observed_utc=snap["observed_utc"], paid=paid,
@@ -77,12 +79,17 @@ def build_bridge_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
         local=dict(llama_swap=dict(status=status, url=_local_origin(swap.get("url")), paused=status == "paused",
             loaded_models=swap.get("loaded_models", []), configured_models=swap.get("configured_models", []),
             detail=swap.get("detail", "unconfigured"))),
+        herdr=dict(available=hq.get("available", False), active_projects=hq.get("active_projects", []),
+                   **{k: hq.get("totals", {}).get(k, 0) for k in ("active", "verified", "open", "total")}),
         teammates=dict(available=team.get("available", False), **{k: totals.get(k, 0)
                        for k in ("running", "total", "succeeded", "failed")}))
 
 
 def write_latest_snapshot(path: Path, snapshot: dict[str, Any]) -> None:
-    payload = json.dumps(build_bridge_snapshot(snapshot), separators=(",", ":"), allow_nan=False).encode()
+    bridge = build_bridge_snapshot(snapshot)
+    if not (snapshot.get("herdr") or {}).get("root"):  # Preserve the unconfigured v1 wire contract.
+        bridge.pop("herdr", None)
+    payload = json.dumps(bridge, separators=(",", ":"), allow_nan=False).encode()
     if len(payload) >= 65536:
         raise ValueError("Bridge snapshot exceeds size limit")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,6 +116,14 @@ def _publish_snapshot(data_dir: Path, snap: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 # Main orchestrator
 # ---------------------------------------------------------------------------
+def _merge_totals(target, *sources):
+    for source in sources:
+        for key, channels in source.items():
+            dest = target.setdefault(key, {})
+            for channel, count in channels.items():
+                dest[channel] = dest.get(channel, 0) + count
+
+
 def collect_snapshot(
     db_path: Path = DEFAULT_DB_PATH,
     history_db: Path = DEFAULT_HISTORY_DB,
@@ -132,6 +147,7 @@ def collect_snapshot(
     teammates_db: Path | None = None,
     write_latest_snapshot: bool | None = None,
     scorecard_file: Path | None = None,
+    herdr_dir: Path | None = None,
 ) -> dict[str, Any]:
     now = utc_now()
     con = open_db(db_path)
@@ -140,8 +156,11 @@ def collect_snapshot(
         seed_from_history_db(con, history_db)
         seed_from_claude_usage(con, data_dir / "claude-usage.jsonl")
         seed_from_astra_usage(con, data_dir / "astra-usage.jsonl")
-        seed_from_codex_rollouts(con, codex_dir)
-
+        config = load_local_hosts_config(local_hosts_config)
+        root = herdr_dir or os.getenv("PROVIDER_ROUTER_HERDR_DIR", "").strip() or (config.get("herdr_dir") or "").strip()
+        resolved_herdr = Path(os.path.expandvars(os.path.expanduser(str(root)))) if root else None
+        rollouts = [codex_dir, *herdr_rollout_dirs(resolved_herdr)]
+        seed_from_codex_rollouts(con, rollouts)
         # 2. Resolve binaries
         if agy_exe is None:
             agy_exe = resolve_exe(
@@ -159,7 +178,6 @@ def collect_snapshot(
                     r"C:\Program Files\WindowsApps\NousResearchInc.HermesAgent*\app\resources\agent-payload\bin\hermes.exe",
                 ],
             )
-
         hermes_pools = {
             "codex": ("openai-codex", "Codex"),
             "google": ("google-ai-ultra", "Google AI Ultra"),
@@ -168,13 +186,11 @@ def collect_snapshot(
         all_paid = ["agy", *hermes_pools]
         wanted = [p.lower() for p in providers_filter] if providers_filter else all_paid
         wanted = [p for p in all_paid if p in wanted]
-
         # Check persisted cooldowns (prevents hammering rate-limited endpoints like Anthropic OAuth)
         cooldowns = {
             row[0]: (parse_dt(row[1]), row[2])
             for row in con.execute("SELECT provider, retry_after_utc, note FROM provider_cooldowns").fetchall()
         }
-
         paid_results: dict[str, dict[str, Any]] = {}
         if not no_network:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(wanted))) as ex:
@@ -209,7 +225,7 @@ def collect_snapshot(
                         futs[p] = ex.submit(poll_agy, agy_exe, now)
                     else:
                         futs[p] = ex.submit(
-                            poll_hermes_provider, hermes_exe, p, slug, slug, title, now, codex_dir if p == "codex" else None
+                            poll_hermes_provider, hermes_exe, p, slug, slug, title, now, rollouts if p == "codex" else None
                         )
                 for p, fut in futs.items():
                     r = fut.result()
@@ -250,20 +266,19 @@ def collect_snapshot(
                         "elapsed_ms": r.get("elapsed_ms", 0),
                     }
                 )
-
         # 3. Record snapshots + live coupling + live Hermes token auto-pairing
         hermes_totals = read_hermes_token_totals(hermes_dbs if hermes_dbs is not None else DEFAULT_HERMES_DBS)
         if teammates_db is None:
             teammates_db = Path(os.getenv("PROVIDER_ROUTER_TEAMMATES_DB") or DEFAULT_TEAMMATES_DB)
         runs = _run_rows(teammates_db)
         teammates_summary = _run_summary(teammates_db, runs, now)
-        hermes_totals.update(_agy_totals(runs))  # disjoint pools: only agy-acp
+        herdr_summary, worker_totals = read_herdr_state(resolved_herdr)
+        _merge_totals(hermes_totals, _paid_teammate_totals(runs), worker_totals)
         if not no_network:
             record_live_observations(con, paid_pools, hermes_totals, now)
         con.commit()
-
         # 4. Compute dynamic coupling, token calibrations, burn rates, and Provider Router evals
-        coupling_stats = compute_coupling_stats(con)
+        coupling_stats = compute_coupling_stats(con, {p["pool"]: p.get("plan", "") for p in paid_pools})
         for pe in paid_pools:
             # Restore only after recording live observations so cache hits never train calibration.
             if pe["source"] == "unavailable" and not pe["buckets"]:
@@ -302,7 +317,6 @@ def collect_snapshot(
             now=now,
             eval_jsonl_file=eval_jsonl_file,
         )
-        config = load_local_hosts_config(local_hosts_config)
         local_hw = read_local_endpoints(local_hosts_config, eval_summary, no_network=no_network,
                                         llama_swap_live=llama_swap_live, config=config,
                                         configured_models=read_llama_swap_models(data_dir / "llama-swap/config.yaml"))
@@ -388,6 +402,7 @@ def collect_snapshot(
         snap = {
             "schema_version": 1,
             "teammates": teammates_summary,
+            "herdr": herdr_summary,
             "observed_utc": iso_utc(now),
             "db_path": str(db_path),
             "paid": paid_pools,
@@ -410,6 +425,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data-dir", type=Path)
     ap.add_argument("--db", type=Path)
+    ap.add_argument("--herdr-dir", type=Path)
     ap.add_argument("--teammates-db", type=Path, default=os.environ.get("PROVIDER_ROUTER_TEAMMATES_DB") or DEFAULT_TEAMMATES_DB)
     ap.add_argument("--write-latest", "--write-latest-snapshot", dest="write_latest_snapshot",
                     action=argparse.BooleanOptionalAction, default=None)
@@ -454,6 +470,7 @@ def main() -> int:
         hosts = Path(os.environ["PROVIDER_ROUTER_LOCAL_HOSTS_CONFIG"])
     snap = collect_snapshot(
         data_dir=data_dir,
+        herdr_dir=args.herdr_dir,
         teammates_db=args.teammates_db, write_latest_snapshot=args.write_latest_snapshot,
         db_path=args.db or data_dir / "usage-watch.sqlite3",
         history_db=args.history_db or data_dir / "history.sqlite3",

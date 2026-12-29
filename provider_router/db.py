@@ -9,6 +9,13 @@ from typing import Any
 from .timeutil import WINDOW_ORDER, iso_utc, model_family, norm_window, parse_dt, utc_now
 
 
+def plan_rows(rows, active_plans):
+    """Rows start with pool and end with plan_tag. Preserve history until a match exists."""
+    plans = {p: str(v or '').strip().lower() for p, v in (active_plans or {}).items()}
+    matched = {r[0] for r in rows if r[-1] and r[-1] == plans.get(r[0])}
+    return (r for r in rows if r[0] not in matched or r[-1] == plans[r[0]])
+
+
 def open_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(db_path), timeout=10)
@@ -93,6 +100,9 @@ def open_db(db_path: Path) -> sqlite3.Connection:
         """
     )
     # Safe additive migrations for existing SQLite databases
+    for table in ('token_cal_samples', 'coupling_samples'):
+        if 'plan_tag' not in {r[1] for r in con.execute(f'PRAGMA table_info({table})')}:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN plan_tag TEXT NOT NULL DEFAULT ''")
     cal_cols = {r[1] for r in con.execute("PRAGMA table_info(token_cal_samples)").fetchall()}
     if "cache_write_tokens" not in cal_cols:
         con.execute("ALTER TABLE token_cal_samples ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0")
@@ -334,16 +344,25 @@ def seed_from_astra_usage(con: sqlite3.Connection, astra_jsonl: Path) -> None:
         prev = cur
 
 
-def seed_from_codex_rollouts(con: sqlite3.Connection, codex_dir: Path, max_files: int = 8) -> None:
-    if not codex_dir.exists():
-        return
+def rollout_files(codex_dir, limit):
+    files = {}
+    for root in [codex_dir] if isinstance(codex_dir, Path) else codex_dir:
+        for folder, dirs, names in root.walk():
+            dirs[:] = [d for d in dirs if not (folder / d).is_junction()]
+            for name in names:
+                if name.startswith('rollout-') and name.endswith('.jsonl'):
+                    path = folder / name
+                    try:
+                        if not path.is_symlink() and path.is_file():
+                            files[path] = path.stat().st_mtime_ns
+                    except OSError:
+                        continue
+    return sorted(files, key=files.get, reverse=True)[:limit]
+
+
+def seed_from_codex_rollouts(con: sqlite3.Connection, codex_dir: Path | list[Path], max_files: int = 8) -> None:
     pool = "openai-codex"
-    files = sorted(
-        codex_dir.rglob("rollout-*.jsonl"),
-        key=lambda p: p.stat().st_mtime if p.exists() else 0,
-        reverse=True,
-    )[:max_files]
-    for fpath in files:
+    for fpath in rollout_files(codex_dir, max_files):
         fname = fpath.name
         # Track last tick anchors per window so integer-percent meters accumulate
         # ALL intermediate tokens between ticks (eliminating single-turn selection bias).
@@ -351,9 +370,9 @@ def seed_from_codex_rollouts(con: sqlite3.Connection, codex_dir: Path, max_files
         anchor_wk = None
         anchor_cp = None
         try:
-            with fpath.open("r", encoding="utf-8", errors="replace") as fh:
+            with fpath.open("rb") as fh:
                 for lno, line in enumerate(fh):
-                    if '"token_count"' not in line or '"rate_limits":{' not in line:
+                    if b'"token_count"' not in line or b'"rate_limits"' not in line:
                         continue
                     try:
                         obj = json.loads(line)
@@ -363,7 +382,12 @@ def seed_from_codex_rollouts(con: sqlite3.Connection, codex_dir: Path, max_files
                     info = p.get("info") or {}
                     tot_u = info.get("total_token_usage") or {}
                     rl = p.get("rate_limits") or {}
+                    plan_tag = str(rl.get('plan_type') or '').strip().lower()
                     pr, sec = rl.get("primary") or {}, rl.get("secondary") or {}
+                    if str(pr.get('window_minutes')) == '10080':
+                        pr, sec = sec, pr
+                    if not pr and sec.get('used_percent') is not None:
+                        pr = {'used_percent': 0}  # no session ticks for a weekly-only plan
                     if not tot_u or pr.get("used_percent") is None or sec.get("used_percent") is None:
                         continue
                     inp = int(tot_u.get("input_tokens") or 0)
@@ -380,9 +404,9 @@ def seed_from_codex_rollouts(con: sqlite3.Connection, codex_dir: Path, max_files
                         reas,
                         tot,
                         float(pr["used_percent"]),
-                        pr.get("resets_at"),
+                        (plan_tag, pr.get("resets_at")),
                         float(sec["used_percent"]),
-                        sec.get("resets_at"),
+                        (plan_tag, sec.get("resets_at")),
                     )
 
                     # 5h tick accumulator
@@ -401,10 +425,10 @@ def seed_from_codex_rollouts(con: sqlite3.Connection, codex_dir: Path, max_files
                                 """
                                 INSERT OR IGNORE INTO token_cal_samples
                                 (source_key, ts_utc, pool, model_hint, window, delta_pct,
-                                 input_tokens, output_tokens, cache_read_tokens, reasoning_tokens, total_tokens, source)
-                                VALUES (?, ?, ?, 'codex-session', '5h', ?, ?, ?, ?, ?, ?, 'codex_rollout')
+                                 input_tokens, output_tokens, cache_read_tokens, reasoning_tokens, total_tokens, source, plan_tag)
+                                VALUES (?, ?, ?, 'codex-session', '5h', ?, ?, ?, ?, ?, ?, 'codex_rollout', ?)
                                 """,
-                                (f"codex_acc:{fname}:{lno}:5h", cur[1], pool, d5, uncached_in, dout, dcache, dreas, dtot),
+                                (f"codex_acc:{fname}:{lno}:5h", cur[1], pool, d5, uncached_in, dout, dcache, dreas, dtot, plan_tag),
                             )
                         anchor_5h = cur
 
@@ -424,10 +448,10 @@ def seed_from_codex_rollouts(con: sqlite3.Connection, codex_dir: Path, max_files
                                 """
                                 INSERT OR IGNORE INTO token_cal_samples
                                 (source_key, ts_utc, pool, model_hint, window, delta_pct,
-                                 input_tokens, output_tokens, cache_read_tokens, reasoning_tokens, total_tokens, source)
-                                VALUES (?, ?, ?, 'codex-session', 'weekly', ?, ?, ?, ?, ?, ?, 'codex_rollout')
+                                 input_tokens, output_tokens, cache_read_tokens, reasoning_tokens, total_tokens, source, plan_tag)
+                                VALUES (?, ?, ?, 'codex-session', 'weekly', ?, ?, ?, ?, ?, ?, 'codex_rollout', ?)
                                 """,
-                                (f"codex_acc:{fname}:{lno}:wk", cur[1], pool, dw, uncached_in, dout, dcache, dreas, dtot),
+                                (f"codex_acc:{fname}:{lno}:wk", cur[1], pool, dw, uncached_in, dout, dcache, dreas, dtot, plan_tag),
                             )
                         anchor_wk = cur
 
@@ -447,10 +471,10 @@ def seed_from_codex_rollouts(con: sqlite3.Connection, codex_dir: Path, max_files
                             con.execute(
                                 """
                                 INSERT OR IGNORE INTO coupling_samples
-                                (source_key, ts_utc, pool, delta_5h, delta_wk, source)
-                                VALUES (?, ?, ?, ?, ?, 'codex_rollout')
+                                (source_key, ts_utc, pool, delta_5h, delta_wk, source, plan_tag)
+                                VALUES (?, ?, ?, ?, ?, 'codex_rollout', ?)
                                 """,
-                                (f"codex_couple_acc:{fname}:{lno}", cur[1], pool, d5c, dwc),
+                                (f"codex_couple_acc:{fname}:{lno}", cur[1], pool, d5c, dwc, plan_tag),
                             )
                         anchor_cp = cur
         except OSError:

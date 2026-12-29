@@ -7,10 +7,12 @@ import re
 import shutil
 import subprocess
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .db import rollout_files
 from .timeutil import WINDOW_ORDER, iso_utc, norm_window, parse_dt, parse_retry_after
 
 
@@ -102,7 +104,7 @@ def poll_hermes_provider(
     pool_id: str,
     default_title: str,
     now: datetime,
-    codex_dir: Path | None = None,
+    codex_dir: Path | list[Path] | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     res_err = None
@@ -111,6 +113,7 @@ def poll_hermes_provider(
     unconfigured = False
     buckets: list[dict[str, Any]] = []
     title = default_title
+    plan = None
     source = "live"
 
     if hermes_exe:
@@ -123,7 +126,7 @@ def poll_hermes_provider(
                 data = json.loads(out)
                 unavail = data.get("unavailable_reason")
                 wins = data.get("windows") or []
-                plan = data.get("plan")
+                plan = str(data.get("plan") or "").strip()
                 if plan:
                     title = f"{default_title} ({plan})"
                 asof_dt = parse_dt(data.get("fetched_at")) or now
@@ -156,10 +159,11 @@ def poll_hermes_provider(
         unconfigured = provider_key not in ("codex",)
 
     # Automatic fallback for Codex to local rollout logs if live API unavailable
-    if provider_key == "codex" and not buckets and codex_dir and codex_dir.exists():
+    if provider_key == "codex" and not buckets and codex_dir:
         fb = read_codex_rollout_latest(codex_dir, now)
         if fb:
             title, buckets = fb
+            plan = title.partition('(')[2].rstrip(')')
             source = "log"
             res_err = None
             unavail = None
@@ -167,6 +171,7 @@ def poll_hermes_provider(
     ms = int((time.perf_counter() - t0) * 1000)
     pool_entry = {
         "pool": pool_id,
+        "plan": str(plan or '').strip().lower(),
         "title": title,
         "provider": provider_key,
         "subtitle": "",
@@ -189,27 +194,21 @@ def poll_hermes_provider(
     }
 
 
-def read_codex_rollout_latest(codex_dir: Path, now: datetime) -> tuple[str, list[dict[str, Any]]] | None:
-    files = sorted(
-        codex_dir.rglob("rollout-*.jsonl"),
-        key=lambda p: p.stat().st_mtime if p.exists() else 0,
-        reverse=True,
-    )[:6]
-    for fpath in files:
+def read_codex_rollout_latest(codex_dir: Path | list[Path], now: datetime) -> tuple[str, list[dict[str, Any]]] | None:
+    for fpath in rollout_files(codex_dir, 6):
         try:
-            lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]
+            with fpath.open('rb') as stream:
+                lines = deque((line for line in stream if b'"rate_limits"' in line and b'"token_count"' in line), 400)
         except OSError:
             continue
         for line in reversed(lines):
-            if '"rate_limits":{' not in line:
-                continue
             try:
                 obj = json.loads(line)
                 rl = (obj.get("payload") or {}).get("rate_limits")
                 if not rl:
                     continue
                 asof = parse_dt(obj.get("timestamp")) or now
-                plan = rl.get("plan_type")
+                plan = str(rl.get("plan_type") or '').strip()
                 title = f"Codex ({plan})" if plan else "Codex"
                 buckets = []
                 for k in ("primary", "secondary"):
@@ -231,7 +230,8 @@ def read_codex_rollout_latest(codex_dir: Path, now: datetime) -> tuple[str, list
                         }
                     )
                 buckets.sort(key=lambda x: (WINDOW_ORDER.get(x["window"], 9), x["window"]))
-                return title, buckets
+                if buckets:
+                    return title, buckets
             except ValueError:
                 continue
     return None

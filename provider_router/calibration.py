@@ -3,15 +3,15 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Any
+from .db import plan_rows
 from .timeutil import iso_utc, utc_now, weighted_equiv_tokens
 
 
-def compute_coupling_stats(con: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+def compute_coupling_stats(con: sqlite3.Connection, active_plans: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
     """Compute robust 5h/weekly coupling ratio per pool (ignoring impossible d5 < dw async lag)."""
     grouped: dict[str, list[tuple[float, float, str]]] = {}
-    for pool, d5, dw, src in con.execute(
-        "SELECT pool, delta_5h, delta_wk, source FROM coupling_samples"
-    ).fetchall():
+    rows = con.execute("SELECT pool, delta_5h, delta_wk, source, plan_tag FROM coupling_samples").fetchall()
+    for pool, d5, dw, src, _ in plan_rows(rows, active_plans):
         d5_f = float(d5 or 0)
         dw_f = float(dw or 0)
         if dw_f > 0 and d5_f >= (dw_f * 0.99):
@@ -220,28 +220,28 @@ def compute_token_calibrations(
     """Build per-pool, per-model token-to-quota calibration, weighted equiv, spread, and NNLS cost model."""
     now = now or utc_now()
     day_ago = iso_utc(now - timedelta(hours=24))
-
+    plans = {p["pool"]: p.get("plan") for p in paid_pools}
     ext_burn_by_pool: dict[str, float] = {}
     for pool, sdp in con.execute(
         "SELECT pool, SUM(delta_pct) FROM external_burn_events WHERE ts_utc >= ? GROUP BY pool",
         (day_ago,),
     ).fetchall():
         ext_burn_by_pool[str(pool)] = round(float(sdp or 0.0), 2)
-
+    weekly_only = {p["pool"] for p in paid_pools if {b["window"] for b in p.get("buckets") or []} == {"weekly"}}
     raw_rows = con.execute(
         """
         SELECT pool, model_hint, window, delta_pct,
                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-               reasoning_tokens, total_tokens, source
+               reasoning_tokens, total_tokens, source, plan_tag
         FROM token_cal_samples
         WHERE delta_pct > 0
         """
     ).fetchall()
-
     grouped: dict[tuple[str, str, str], list[tuple[Any, ...]]] = {}
-    for row in raw_rows:
+    for row in plan_rows(raw_rows, plans):
+        if row[0] in weekly_only and row[2] == "5h":
+            continue
         grouped.setdefault((str(row[0]), str(row[1]), str(row[2])), []).append(row)
-
     raw_map: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
     for (pool, mod, win), srows in grouped.items():
         dp_f = sum(float(r[3]) for r in srows)
@@ -328,7 +328,7 @@ def compute_token_calibrations(
                 "sources": w5["sources"] + ["derived_via_k"],
                 "derived": True,
             }
-        elif k and "weekly" in win_map and "5h" not in win_map:
+        elif k and pool not in weekly_only and "weekly" in win_map and "5h" not in win_map:
             ww = win_map["weekly"]
             win_map["5h"] = {
                 "samples_n": ww["samples_n"],
@@ -411,7 +411,7 @@ def compute_token_calibrations(
 
 def build_subscription_rollups(matrix_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Aggregate weekly-normalized capacity by billing subscription (1 representative model per pool, no double-counting)."""
-    # Group distinct pools under each paid subscription bill
+    codex = next((r.get("pool_title") or "" for r in matrix_rows if r["pool"] == "openai-codex"), "")
     sub_defs: list[dict[str, Any]] = [
         {
             "id": "google_ultra",
@@ -425,7 +425,7 @@ def build_subscription_rollups(matrix_rows: list[dict[str, Any]]) -> list[dict[s
         },
         {
             "id": "openai_plus",
-            "title": "ChatGPT Plus / Codex (1 bill)",
+            "title": f"{codex} (1 bill)" if "(" in codex else "ChatGPT Plus / Codex (1 bill)",
             "pools": ["openai-codex"],
             "prefer_models": {
                 "openai-codex": ["gpt-6.3-astra", "codex-session"],

@@ -86,6 +86,7 @@ def complete(rows):
             and (row[key] == 100 or row[key + "_reset"] is not None)
             for row in rows
             for key in ("5h", "weekly")
+            if not (row["pool"] == "openai-codex" and key == "5h" and row[key] is None)
         )
     )
 

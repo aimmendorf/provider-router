@@ -36,10 +36,11 @@ from provider_router.timeutil import (
     utc_now, iso_utc, parse_dt, norm_window, model_family, parse_retry_after, _percentile,
     _safe_float, _safe_int,
 )
+from provider_router.herdr import read_herdr_state, herdr_rollout_dirs
 from provider_router.teammates import (
     discover_hermes_dbs, DEFAULT_HERMES_DBS, _RUN_FIELDS, _CHANNELS, _run_rows, _route,
     read_teammates_summary, _summary_contract, read_teammates_db, _timing, _run_summary,
-    read_teammates_token_totals, _agy_totals, read_hermes_token_totals,
+    read_teammates_token_totals, _agy_totals, _paid_teammate_totals, read_hermes_token_totals,
 )
 from provider_router.db import (
     open_db, seed_from_history_db, seed_from_claude_usage, seed_from_astra_usage,

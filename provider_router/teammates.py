@@ -169,6 +169,25 @@ def _agy_totals(rows):
     return totals
 
 
+def _paid_teammate_totals(rows):
+    totals = _agy_totals(rows)
+    direct = ("openai-codex", "google-ai-ultra")
+    for row in rows or ():
+        provider = row["provider"]
+        if str(provider or "").lower().startswith(("bifrost", "local", "free")):
+            continue
+        pool = provider if provider in direct else row["requested_route"]
+        if (provider == "agy-acp" or pool not in direct or row["status"] not in ("succeeded", "failed", "completed")
+                or row["usage_source"] != "final" or row["usage_issue"] is not None
+                or _safe_int(row["tokens_total"]) <= 0):
+            continue
+        acc = totals.setdefault((pool, model_family(row["model"], pool)), {})
+        for channel in _CHANNELS.values():
+            key = channel + "_tokens"
+            acc[key] = acc.get(key, 0) + _safe_int(row["tokens_" + channel])
+    return totals
+
+
 def read_hermes_token_totals(hermes_dbs: list[tuple[str, Path]]) -> dict[tuple[str, str], dict[str, int]]:
     """Sum token usage across Hermes profiles grouped by (pool, model_family)."""
     totals: dict[tuple[str, str], dict[str, int]] = {}
