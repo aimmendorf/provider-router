@@ -74,8 +74,9 @@ if ($Action -eq 'init-token') {
 if ($Action -eq 'start' -and !$owned) {
     $null = [IO.Directory]::CreateDirectory($logs)
     $dirArg = $DataDir -replace '(\\+)$', '$1$1'
+    $py = Find-Python
     $launch = @{
-        FilePath = Find-Python
+        FilePath = $py
         WorkingDirectory = $PSScriptRoot
         ArgumentList = "-B -m provider_router.daemon --data-dir `"$dirArg`" --listen $Listen --fast-interval $FastInterval --slow-interval $SlowInterval"
         WindowStyle = 'Hidden'
@@ -85,12 +86,14 @@ if ($Action -eq 'start' -and !$owned) {
     }
     $proc = Start-Process @launch
     try {
-        $info = @{pid=$proc.Id; exe=$proc.Path; started=$proc.StartTime.ToUniversalTime().Ticks.ToString(); data_dir=$DataDir; listen=$Listen}
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while (!(Test-Ready $proc)) {
             if ($proc.HasExited -or $timer.Elapsed.TotalSeconds -ge 10) { throw "Daemon not ready; check $logs" }
             Start-Sleep -Milliseconds 100
         }
+        $live = Get-Process -Id $proc.Id
+        $exePath = if ($live.Path) { $live.Path } else { $py }
+        $info = @{pid=$proc.Id; exe=$exePath; started=$live.StartTime.ToUniversalTime().Ticks.ToString(); data_dir=$DataDir; listen=$Listen}
         $info | ConvertTo-Json | Set-Content -LiteralPath "$record.tmp" -Encoding UTF8
         Move-Item -LiteralPath "$record.tmp" -Destination $record -Force
         $owned = Get-Owned
