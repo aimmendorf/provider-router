@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import usage_telemetry as ut
+from provider_router import local_stack, pollers, snapshot, teammates
 
 
 class TestLocalTelemetry(unittest.TestCase):
@@ -33,7 +34,7 @@ bifrost_provider_key_up{provider="foo",key_name="hidden"} 1''')
 
     def test_swap_states(self):
         self.assertIsNone(ut.read_llama_swap_status(None))
-        with patch.object(ut, "_local_get") as get:
+        with patch.object(local_stack, "_local_get") as get:
             for live, status, detail in [
                 ({"paused": True, "paused_models": {"qwen9": True}}, "paused", "PAUSED (503 lock active): qwen9"),
                 ({"running": [{"model": "qwen9", "ttl": 30}]}, "loaded", "LOADED: qwen9 (TTL 30s)"),
@@ -62,7 +63,7 @@ bifrost_provider_key_up{provider="foo",key_name="hidden"} 1''')
         self.assertEqual(ut.read_bifrost_gateway(None, {})["detail"], "online (0 requests)")
 
     def test_poll_guards(self):
-        with patch.object(ut, "_local_get") as get, patch.dict(os.environ, clear=True):
+        with patch.object(local_stack, "_local_get") as get, patch.dict(os.environ, clear=True):
             for reader in (ut.read_llama_swap_status, ut.read_bifrost_gateway):
                 self.assertEqual(reader(self.origin)["status"], "auth_required")
             os.environ.update(MAIN_SWAP_KEY="fixture", BIFROST_SETUP_TOKEN="fixture")
@@ -77,7 +78,7 @@ bifrost_provider_key_up{provider="foo",key_name="hidden"} 1''')
         responses = [io.BytesIO(b'{"running":[{"model":"a"}]}'),
                      io.BytesIO(('data: {"type":"ping"}\n\ndata: ' + event + '\n').encode()),
                      io.BytesIO(b'bifrost_success_requests_total{provider="p",model="a"} 3')]
-        with patch.object(ut, "_local_get", side_effect=responses) as get, patch.dict(
+        with patch.object(local_stack, "_local_get", side_effect=responses) as get, patch.dict(
                 os.environ, MAIN_SWAP_KEY="fixture", BIFROST_SETUP_TOKEN="fixture"):
             self.assertEqual(ut.read_llama_swap_status(self.origin)["status"], "paused")
             self.assertEqual(ut.read_bifrost_gateway(self.origin)["totals"]["success"], 3)
@@ -285,7 +286,7 @@ foreach ($file in Get-ChildItem *.ps1) {
     def test_swap_live_registry(self):
         event = b'data: {"type":"pauseChanged","data":{"paused":false}}'
         for response, expected in [(b'{"data":[{"id":"one"},{"id":"two"}]}', ['one','two']), (b'bad', [])]:
-            with patch.object(ut, '_local_get', side_effect=[io.BytesIO(b'{"running":[]}'),
+            with patch.object(local_stack, '_local_get', side_effect=[io.BytesIO(b'{"running":[]}'),
                     io.BytesIO(event), io.BytesIO(response)]) as get:
                 live = ut._swap_snapshot('http://localhost', 'fixture')
                 self.assertEqual(get.call_args.args[0], 'http://localhost/v1/models')
@@ -298,7 +299,7 @@ foreach ($file in Get-ChildItem *.ps1) {
         for reason in ("Usage temporarily unavailable", "PRIVATE_QUOTA_REASON"):
             with self.subTest(reason=reason):
                 data = dict(source="google", unavailable_reason=reason, windows=[])
-                with patch.object(ut, "run_cli_json", return_value=(0, json.dumps(data), stderr)):
+                with patch.object(pollers, "run_cli_json", return_value=(0, json.dumps(data), stderr)):
                     result = ut.poll_hermes_provider("hermes", "google", slug, slug, "Google AI Ultra", now)
                 self.assertEqual(result["source"], "unavailable")
                 self.assertIn(reason, result["pools"][0]["note"])
@@ -310,7 +311,7 @@ foreach ($file in Get-ChildItem *.ps1) {
     def test_hermes_anthropic_rate_limit_cooldown(self):
         now = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
         data = dict(unavailable_reason="rate limit retry after 2m", windows=[])
-        with patch.object(ut, "run_cli_json", return_value=(0, json.dumps(data), "")):
+        with patch.object(pollers, "run_cli_json", return_value=(0, json.dumps(data), "")):
             result = ut.poll_hermes_provider("hermes", "anthropic", "anthropic", "anthropic", "Anthropic", now)
         self.assertEqual(result["source"], "cooldown")
         self.assertEqual(result["pools"][0]["retry_after_utc"], ut.iso_utc(now + timedelta(seconds=150)))
@@ -324,9 +325,9 @@ foreach ($file in Get-ChildItem *.ps1) {
         empty = dict(source="google", unavailable_reason=reason, windows=[])
         live = dict(source=empty["source"], windows=[dict(label="monthly", used_percent=25,
                                                          resets_at=reset.isoformat())])
-        with (tempfile.TemporaryDirectory() as tmp, patch.object(ut, "utc_now") as clock,
-              patch.object(ut, "refresh_openrouter_free_catalog"),
-              patch.object(ut, "read_local_endpoints", return_value=[]), patch.object(ut, "run_cli_json") as cli):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(snapshot, "utc_now") as clock,
+              patch.object(snapshot, "refresh_openrouter_free_catalog"),
+              patch.object(snapshot, "read_local_endpoints", return_value=[]), patch.object(pollers, "run_cli_json") as cli):
             root = Path(tmp)
             kwargs = self.fixture(root)
             kwargs.update(providers_filter=["google"], hermes_exe="fake", agy_exe="fake")
@@ -364,10 +365,10 @@ foreach ($file in Get-ChildItem *.ps1) {
     def test_google_cooldown_preserves_pool_and_skips_second_poll(self):
         now = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
         data = dict(unavailable_reason="rate-limited; retry-after 2m", windows=[])
-        with (tempfile.TemporaryDirectory() as tmp, patch.object(ut, "utc_now", return_value=now),
-              patch.object(ut, "refresh_openrouter_free_catalog"),
-              patch.object(ut, "read_local_endpoints", return_value=[]),
-              patch.object(ut, "run_cli_json", return_value=(0, json.dumps(data), "")) as cli):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(snapshot, "utc_now", return_value=now),
+              patch.object(snapshot, "refresh_openrouter_free_catalog"),
+              patch.object(snapshot, "read_local_endpoints", return_value=[]),
+              patch.object(pollers, "run_cli_json", return_value=(0, json.dumps(data), "")) as cli):
             kwargs = self.fixture(Path(tmp))
             kwargs.update(providers_filter=["google"], hermes_exe="fake", agy_exe="fake")
             for _ in range(2):
@@ -381,9 +382,9 @@ foreach ($file in Get-ChildItem *.ps1) {
             root = Path(tmp)
             kwargs = self.fixture(root)
             target = root / "latest-snapshot.json"
-            with (patch.object(ut, "poll_agy", return_value={"error": "PRIVATE_ERROR"}),
-                  patch.object(ut, "refresh_openrouter_free_catalog"), patch.object(ut, "read_local_endpoints", return_value=[]),
-                  patch.object(ut, "record_live_observations") as record, patch.object(os, "replace", wraps=os.replace) as replace):
+            with (patch.object(snapshot, "poll_agy", return_value={"error": "PRIVATE_ERROR"}),
+                  patch.object(snapshot, "refresh_openrouter_free_catalog"), patch.object(snapshot, "read_local_endpoints", return_value=[]),
+                  patch.object(snapshot, "record_live_observations") as record, patch.object(os, "replace", wraps=os.replace) as replace):
                 ut.collect_snapshot(**kwargs)
                 self.assertIn(("agy:Gemini Models", "gemini-4-carbon"), record.call_args.args[2])
                 source, dest = replace.call_args.args
@@ -532,7 +533,7 @@ class TestDataPaths(unittest.TestCase):
                 self.assertEqual(ut.resolve_data_dir(), ut.DEFAULT_LOCALAPPDATA / "ProviderRouter")
 
     def test_dynamic_profiles(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(ut, "DEFAULT_LOCALAPPDATA", Path(tmp)):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(teammates, "DEFAULT_LOCALAPPDATA", Path(tmp)):
             home = Path(tmp) / "hermes"
             expected = [("default", home / "state.db")]
             self.assertEqual(ut.discover_hermes_dbs(), expected)
@@ -557,12 +558,12 @@ class TestDataPaths(unittest.TestCase):
             argv.extend(["--teammates-db", str(root / "missing.db")])
             with (
                 patch("sys.argv", argv), patch("sys.stdout", new_callable=io.StringIO) as stdout,
-                patch.object(ut, "DEFAULT_LOCALAPPDATA", Path(tmp)),
-                patch.object(ut, "DEFAULT_HERMES_DBS", []),
-                patch.object(ut, "seed_from_codex_rollouts"),
+                patch.object(snapshot, "DEFAULT_LOCALAPPDATA", Path(tmp)),
+                patch.object(snapshot, "DEFAULT_HERMES_DBS", []),
+                patch.object(snapshot, "seed_from_codex_rollouts"),
                 patch.object(ut.urllib.request, "urlopen") as http,
                 patch.object(ut.socket, "socket") as sock,
-                patch.object(ut, "read_eval_summary", wraps=ut.read_eval_summary) as history,
+                patch.object(snapshot, "read_eval_summary", wraps=ut.read_eval_summary) as history,
             ):
                 self.assertEqual(ut.main(), 0)
                 data = json.loads(stdout.getvalue())
