@@ -20,6 +20,7 @@ pub enum ClientCommand {
     Refresh,
     GamingLock(bool),
     UnloadModel(Option<String>),
+    ClearCooldown(String),
     SetHistoryHours(u32),
     Sync,
 }
@@ -181,6 +182,10 @@ fn action(addr: SocketAddr, dir: &Path, cmd: ClientCommand) -> Result<String, St
         Refresh => ("refresh", serde_json::json!({})),
         GamingLock(enable) => ("gaming-lock", serde_json::json!({"enable":enable})),
         UnloadModel(model) => ("unload-model", model.map_or(serde_json::json!({}), |m| serde_json::json!({"model":m}))),
+        ClearCooldown(slug) if matches!(slug.as_str(), "agy" | "codex" | "google" | "anthropic") => {
+            ("clear-cooldown", serde_json::json!({"provider":slug}))
+        }
+        ClearCooldown(_) => return Err("Invalid cooldown provider".into()),
         _ => unreachable!(),
     };
     let key = token(dir).ok_or("Action unavailable: no valid token")?;

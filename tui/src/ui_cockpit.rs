@@ -6,15 +6,6 @@ use crate::{
 };
 use ratatui::{prelude::*, widgets::Block};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-fn row(a: Rect, i: u16) -> Rect {
-    Rect::new(a.x, a.y.saturating_add(i), a.width, u16::from(i < a.height))
-}
-fn card(f: &mut Frame, a: Rect, title: &str, focus: bool) -> Rect {
-    let b = card_block(title, focus);
-    let inner = b.inner(a);
-    f.render_widget(b, a);
-    inner
-}
 fn status(label: &str, ok: bool) -> Span<'static> {
     pill(label, if ok { EMERALD } else { MUTED }, SURFACE_ALT)
 }
@@ -100,13 +91,7 @@ fn paid(f: &mut Frame, a: Rect, app: &mut App, now: u64) {
         let secs = b.and_then(|b| epoch(b.reset_utc.as_deref()?)).map(|t| t as f64 - now as f64).or_else(|| {
             Some(pace?.remaining_s? - s.daemon.age_s.unwrap_or_default() - app.received.elapsed().as_secs_f64())
         });
-        let reset = secs.map_or_else(
-            || "--".into(),
-            |v| {
-                let m = v as u64 / 60;
-                format!("{}h{:02}m", m / 60, m % 60)
-            },
-        );
+        let reset = secs.map_or_else(|| "--".into(), fmt_reset);
         let badge = p.plan.as_deref().filter(|x| !x.is_empty()).or(p.source.as_deref()).unwrap_or("--");
         let eq = p.eq().map_or_else(|| "-- eq".into(), |v| format!("{:.1}k eq", v / 1000.));
         let prefix = if selected { "▸ ".fg(CYAN) } else { "  ".into() };
@@ -202,7 +187,7 @@ fn pipeline_card(f: &mut Frame, a: Rect, s: &Snapshot) {
     let (runs, banner) = pipelines(s);
     let color = if banner.starts_with("CONFLICT") {
         CORAL
-    } else if banner.is_empty() {
+    } else if banner == "CLEAN" {
         TEAL
     } else {
         AMBER
@@ -237,6 +222,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let a = f.area();
     f.render_widget(Block::new().fg(TEXT).bg(BG), a);
     app.pools.clear();
+    app.panes = [Rect::default(); 2];
     app.tabs.clear();
     if a.width < 64 || a.height < 23 {
         f.render_widget("Resize to 64x23 or larger · Q quit", a);
@@ -247,18 +233,26 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let body = Rect::new(0, 3, a.width, a.height - 5);
     let wide = a.width >= 96;
     let keys = if wide {
-        " [1-4] Tabs  [↑/↓] Pool  [T] Horizon(6h/24h/7d)  [G] GPU Lock  [U] Unload  [R] Refresh  [Q] Quit"
+        " [1-4] Tabs  [↑/↓] Select  [/] Filter  [Ctrl+P] Cmds  [?] Help  [B/L] WebUI  [R] Refresh  [Q] Quit"
     } else {
-        " [1-4] Tabs  [↑/↓] Pool  [T] Time  [G] Lock  [U] Unload  [R] Refresh  [Q] Quit"
+        " [/] Filter  [Ctrl+P] Cmds  [?] Help  [B/L] WebUI  [Q] Quit"
     };
     let footer = row(a, a.height - 1);
-    if let Some((msg, _)) = app.toast.as_ref().filter(|(_, end)| *end > Instant::now()) {
+    if app.search_mode || (app.tab == 0 && !app.search.is_empty()) {
+        f.render_widget(filter_pill(app), footer)
+    } else if let Some((msg, _)) = app.toast.as_ref().filter(|(_, end)| *end > Instant::now()) {
         f.render_widget(format!(" {msg}   │   [Q] Quit").fg(GOLD), footer)
     } else {
         f.render_widget(keys.fg(MUTED), footer)
     }
     if app.tab != 0 {
-        f.render_widget(" Coming in WO-3B — press 1 for Cockpit".fg(CYAN), body);
+        let body = Rect::new(0, 3, a.width, a.height - 4);
+        match app.tab {
+            1 => crate::ui_freepool::draw(f, body, app),
+            2 => crate::ui_pipelines::draw(f, body, app),
+            _ => crate::ui_calibration::draw(f, body, app),
+        }
+        crate::overlays::draw(f, app);
         return;
     }
     use Constraint::Percentage as P;
@@ -283,5 +277,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     render_burn_chart(f, chart, &app.history, pool.map_or("", |p| p.pool.as_str()), app.hours);
     gateway(f, g, s);
     pipeline_card(f, u, s);
-    f.render_widget(compute_routing_advice(s).fg(TEAL).bg(SURFACE_ALT), row(a, a.height - 2))
+    f.render_widget(compute_routing_advice(s).fg(TEAL).bg(SURFACE_ALT), row(a, a.height - 2));
+    crate::overlays::draw(f, app);
 }

@@ -15,6 +15,18 @@ pub struct App {
     pub received: Instant,
     pub hours: u32,
     pub tab: usize,
+    pub search: String,
+    pub search_mode: bool,
+    pub show_archived: bool,
+    pub metric: usize,
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_idx: usize,
+    pub help_open: bool,
+    pub pane: usize,
+    pub panes: [Rect; 2],
+    pub scroll: [usize; 4],
+    pub right_scroll: [usize; 4],
     pub pool: usize,
     pub toast: Option<(String, Instant)>,
     pub tabs: Vec<Rect>,
@@ -30,6 +42,18 @@ impl Default for App {
             received: Instant::now(),
             hours: 24,
             tab: 0,
+            search: String::new(),
+            search_mode: false,
+            show_archived: false,
+            metric: 0,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_idx: 0,
+            help_open: false,
+            pane: 0,
+            panes: [Rect::default(); 2],
+            scroll: [0; 4],
+            right_scroll: [0; 4],
             pool: 0,
             toast: None,
             tabs: vec![],
@@ -39,7 +63,7 @@ impl Default for App {
     }
 }
 impl App {
-    fn notice(&mut self, msg: String) {
+    pub fn notice(&mut self, msg: String) {
         self.toast = Some((msg, Instant::now() + Duration::from_secs(3)))
     }
     pub fn update(&mut self, m: Msg) {
@@ -70,18 +94,25 @@ impl App {
                 if k.kind == KeyEventKind::Repeat && !matches!(k.code, K::Up | K::Down | K::Char('j' | 'k')) {
                     return;
                 }
+                if crate::overlays::handle(self, k, tx) {
+                    return;
+                }
                 match k.code {
+                    K::Char('L') => k.code,
                     K::Char(c) => K::Char(c.to_ascii_lowercase()),
                     other => other,
                 }
             }
+            Event::Mouse(_) if self.help_open || self.palette_open || self.search_mode => return,
             Event::Mouse(m) => match m.kind {
                 M::ScrollUp => K::Up,
                 M::ScrollDown => K::Down,
                 M::Down(MouseButton::Left) => {
                     let pos = Position::new(m.column, m.row);
                     if let Some(i) = self.tabs.iter().position(|r| r.contains(pos)) {
-                        self.tab = i
+                        self.switch_tab(i)
+                    } else if let Some(i) = self.panes.iter().position(|r| r.contains(pos)) {
+                        self.pane = i
                     } else if let Some((_, i)) = self.pools.iter().find(|(r, _)| r.contains(pos)) {
                         self.pool = *i
                     }
@@ -91,18 +122,67 @@ impl App {
             },
             _ => return,
         };
+        self.shortcut(code, tx);
+    }
+    fn switch_tab(&mut self, tab: usize) {
+        self.tab = tab;
+        self.pane = usize::from(tab == 3);
+        if tab == 0 {
+            self.search.clear();
+        }
+    }
+    pub fn shortcut(&mut self, code: K, tx: &Sender<Cmd>) {
         let n = self.snap.paid.len().max(1);
+        let split = self.tab != 0;
         let cmd = match code {
+            K::Esc if !self.search.is_empty() => {
+                self.search.clear();
+                return;
+            }
+            K::Char('/') if self.tab == 0 => {
+                self.notice("Filter is available on tabs 2–4".into());
+                return;
+            }
+            K::Char('/') => {
+                self.search_mode = true;
+                return;
+            }
+            K::Char('a') => {
+                self.show_archived = !self.show_archived;
+                return;
+            }
+            K::Char('m') => {
+                self.metric = (self.metric + 1) % 4;
+                return;
+            }
+            K::Left | K::Right | K::Char('h' | 'l') if split => {
+                self.pane = usize::from(matches!(code, K::Right | K::Char('l')));
+                return;
+            }
+            K::Char(c @ ('b' | 'L')) => {
+                let url = if c == 'b' { "http://127.0.0.1:8080" } else { "http://127.0.0.1:8090" };
+                match crate::overlays::open_loopback_browser(url) {
+                    Ok(()) => self.notice(format!("Opening {url}")),
+                    Err(e) => self.notice(format!("Launch failed: {e}")),
+                }
+                return;
+            }
+            K::Up | K::Down | K::Char('j' | 'k') if self.tab != 0 => {
+                let pos = if split && self.pane == 1 { &mut self.right_scroll } else { &mut self.scroll };
+                let delta = if matches!(code, K::Up | K::Char('k')) { -1 } else { 1 };
+                pos[self.tab] = pos[self.tab].saturating_add_signed(delta);
+                return;
+            }
             K::Esc | K::Char('q') => {
                 self.quit = true;
                 return;
             }
             K::Tab => {
-                self.tab = (self.tab + 1) % 4;
+                self.switch_tab((self.tab + 1) % 4);
                 return;
             }
             K::Char(c @ '1'..='4') => {
-                self.tab = c as usize - '1' as usize;
+                self.switch_tab(c as usize - '1' as usize);
                 return;
             }
             K::Up | K::Char('k') => {
@@ -127,6 +207,9 @@ impl App {
             K::Char('u') => Cmd::UnloadModel(None),
             _ => return,
         };
+        self.send(cmd, tx);
+    }
+    pub fn send(&mut self, cmd: Cmd, tx: &Sender<Cmd>) {
         if tx.send(cmd).is_err() {
             self.notice("Client unavailable".into())
         }
@@ -155,9 +238,12 @@ pub fn pipelines(s: &Snapshot) -> (Vec<Run<'_>>, String) {
         }
         let recent = source["recent_runs"].as_array().map_or_else(|| rows(&source["recent"]), Vec::as_slice);
         let mut seen = std::collections::HashSet::new();
-        for (list, running) in [(recent, false), (rows(&source["active_runs"]), true)] {
+        for (list, running) in [(rows(&source["active_runs"]), true), (recent, false)] {
             for v in list {
                 let field = |k: &str| text(&v[k]);
+                if !field("run_id").is_empty() && !seen.insert(field("run_id")) {
+                    continue;
+                }
                 let repo = base(
                     ["project", "repo", "source_root"]
                         .into_iter()
@@ -181,9 +267,6 @@ pub fn pipelines(s: &Snapshot) -> (Vec<Run<'_>>, String) {
                         _ => "OPEN",
                     }
                 };
-                if !field("run_id").is_empty() && !seen.insert(field("run_id")) {
-                    continue;
-                }
                 let amount = if hermes {
                     v["tokens_total"].as_i64().map(|n| format!("{n}t"))
                 } else {
@@ -202,12 +285,14 @@ pub fn pipelines(s: &Snapshot) -> (Vec<Run<'_>>, String) {
     }
     feed.sort_by(|a, b| b.time.cmp(a.time));
     let conflict = active[0].iter().find(|r| !r.is_empty() && active[1].iter().any(|x| x.eq_ignore_ascii_case(r)));
+    let running = s.teammates["totals"]["running"].as_u64().or_else(|| s.teammates["running"].as_u64());
+    let known = feed.iter().filter(|r| r.hermes && r.status == "RUNNING" && !r.repo.is_empty()).count();
     let banner = if let Some(repo) = conflict {
         format!("CONFLICT: {repo}")
-    } else if unknown || s.teammates["running"].as_u64().unwrap_or(0) > 0 {
+    } else if unknown || running.unwrap_or(0) > known as u64 {
         "Repo unknown".into()
     } else {
-        "".into()
+        "CLEAN".into()
     };
     (feed, banner)
 }

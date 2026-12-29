@@ -1,8 +1,12 @@
 mod app;
 mod client;
 pub mod model;
+mod overlays;
 mod theme;
+mod ui_calibration;
 mod ui_cockpit;
+mod ui_freepool;
+mod ui_pipelines;
 mod widgets;
 use app::App;
 use crossterm::{
@@ -68,6 +72,7 @@ fn run() -> io::Result<()> {
     let mut url = "http://127.0.0.1:8085".to_string();
     let mut dir = env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ProviderRouter"));
     let mut dump = None;
+    let mut tab = None;
     let mut args = env::args_os().skip(1);
     let invalid = io::ErrorKind::InvalidInput;
     while let Some(k) = args.next() {
@@ -76,13 +81,22 @@ fn run() -> io::Result<()> {
             Some("--daemon-url") => url = v.into_string().map_err(|_| invalid)?,
             Some("--data-dir") => dir = Some(v.into()),
             Some("--dump-frame") => dump = Some(v),
+            Some("--tab") => {
+                let n = v.to_str().and_then(|s| s.parse::<usize>().ok()).ok_or(invalid)?;
+                tab = Some((1..=4).contains(&n).then_some(n).ok_or(invalid)? - 1);
+            }
             _ => return Err(invalid.into()),
         }
     }
     let addr = client::address(&url).ok_or(invalid)?;
     if let Some(path) = dump {
-        println!("{}", screen(&mut fixture(&fs::read(path)?)?, 120, 36)?);
+        let mut app = fixture(&fs::read(path)?)?;
+        app.tab = tab.unwrap_or(0);
+        println!("{}", screen(&mut app, 120, 36)?);
         return Ok(());
+    }
+    if tab.is_some() {
+        return Err(invalid.into());
     }
     let dir = dir.ok_or(invalid)?;
     std::panic::set_hook(Box::new(|_| {
@@ -123,6 +137,78 @@ fn run() -> io::Result<()> {
 mod tests {
     use super::*;
     use event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    const RICH: &[u8] = br#"{
+        "free":[{"title":"Orion","health":"ready","bifrost_wired":true,"next_action":"Wait"},
+                {"title":"Legacy","archived":true}],
+        "model_performance":[{"model":"Nova","eval_tier":"S","eval_cases":18},
+                             {"model":"Lite","eval_cases":6,"eval_quick":true}],
+        "teammates":{"totals":{"running":1},"active_runs":[{"teammate":"Writer","repo":"alpha"}]},
+        "herdr":{"available":true,"recent_runs":[{"project":"beta","net_lines":23}]},
+        "subscription_rollups":[{"title":"Bundle","cap_wk":{"eq":181400000,"tot":450000}}],
+        "calibration_matrix":[{"model":"Nova","confidence":"HIGH","weekly_norm":{"subdivided_month":true}}]
+    }"#;
+
+    #[test]
+    fn rich_frames() {
+        let mut a = fixture(RICH).unwrap();
+        for (w, h) in [(120, 36), (88, 26)] {
+            for (tab, labels) in [
+                vec!["Paid Subscriptions", "Unified Pipelines"],
+                vec!["Orion", "[W]", "Wait", "[S]", "18c", "6c quick"],
+                vec!["CLEAN", "Writer", "beta", "+23L"],
+                vec!["Bundle", "181.4M/wk", "HIGH", "mo/4.35"],
+            ].into_iter().enumerate() {
+                a.tab = tab;
+                let frame = screen(&mut a, w, h).unwrap();
+                for label in labels {
+                    assert!(frame.contains(label), "missing {label}\n{frame}");
+                }
+                assert!(!frame.contains("Legacy"));
+            }
+        }
+    }
+
+    #[test]
+    fn controls() {
+        use client::ClientCommand as C;
+        use KeyCode::{Char, Down, Enter, Esc};
+        let mut a = fixture(RICH).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let key = |a: &mut App, k| a.input(Event::Key(KeyEvent::new(k, KeyModifiers::NONE)), &tx);
+        let type_in = |a: &mut App, s: &str| s.chars().for_each(|c| key(a, Char(c)));
+        type_in(&mut a, "2A/wAiT");
+        let frame = screen(&mut a, 88, 26).unwrap();
+        assert!(frame.contains("Orion") && !frame.contains("Legacy") && !frame.contains("Nova"));
+        key(&mut a, Esc);
+        assert!(screen(&mut a, 88, 26).unwrap().contains("Legacy"));
+        type_in(&mut a, "4M");
+        assert!(screen(&mut a, 88, 26).unwrap().contains("450k/wk"));
+        a.input(Event::Key(KeyEvent::new(Char('p'), KeyModifiers::CONTROL)), &tx);
+        assert!(screen(&mut a, 88, 26).unwrap().contains("Command Palette"));
+        type_in(&mut a, "cooldown");
+        key(&mut a, Down);
+        key(&mut a, Enter);
+        assert!(matches!(rx.try_recv(), Ok(C::ClearCooldown(s)) if s == "codex"));
+        type_in(&mut a, ":refresh");
+        key(&mut a, Enter);
+        assert!(matches!(rx.try_recv(), Ok(C::Refresh)));
+        type_in(&mut a, "?q");
+        assert!(screen(&mut a, 88, 26).unwrap().contains("Help"));
+        key(&mut a, Esc);
+        assert!(!a.help_open && !a.palette_open && !a.quit);
+    }
+
+    #[test]
+    fn browser_targets() {
+        use overlays::validate_loopback_url as validate;
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            assert!(validate(&format!("http://{host}:8080")).is_some());
+        }
+        for host in ["localhost", "[::1]", "evil:80", "localhost:80/", "localhost:80/x",
+                     "127.0.0.1:1?x", "localhost:80&calc", "localhost:0", "localhost:80\n"] {
+            assert!(validate(&format!("http://{host}")).is_none());
+        }
+    }
     const DATA:&[u8]=br#"{"paid":[{"pool":"Codex","buckets":[{"window":"5h","remaining_pct":84,"effective_pct":46,"phantom_pct":38}]}],"pace":{"Codex|5h":{"window_elapsed_pct":25}},"history":{"hours":24,"series":{"Codex|5h":[{"ts_utc":"2026-12-27T02:00:00Z","remaining_pct":88},{"ts_utc":"2026-12-28T01:59:00Z","remaining_pct":30}]}},"llama_swap":{"status":"paused"},"teammates":{"active_runs":[{"project":"app","teammate":"builder"}]},"herdr":{"active_runs":[{"project":"App"}]}}"#;
     #[test]
     fn cockpit() {
@@ -147,9 +233,10 @@ mod tests {
             }
             assert!(s.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)), "{s}");
             let (tx, _) = std::sync::mpsc::channel();
-            for c in ['2', '3', '4', '1'] {
+            for (c, label) in [('2', "FreePool Providers"), ('3', "Hermes Teammates"),
+                               ('4', "Calibration Matrix"), ('1', "Paid Subscriptions")] {
                 app.input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)), &tx);
-                assert_eq!(screen(&mut app, w, h).unwrap().contains("Coming in WO-3B"), c != '1')
+                assert!(screen(&mut app, w, h).unwrap().contains(label), "missing {label}")
             }
         }
     }
