@@ -66,6 +66,14 @@ $s | ConvertFrom-SecureString | Set-Content -LiteralPath $p -Encoding Unicode
             b['stale'] = True
             self.assertFalse(history.compute_pace_metrics([pool], now))
 
+        for raw, eff, used, ratio, status in [(97.9, 35.4, 2.1, .04, 'under'), (95, 8, 5, .1, 'critical')]:
+            with self.subTest(remaining_pct=raw, effective_pct=eff):
+                b = dict(window='5h', remaining_pct=raw, effective_pct=eff,
+                         reset_utc=iso_utc(now + timedelta(seconds=9000)))
+                result = history.compute_pace_metrics([dict(pool='p', buckets=[b])], now)['p|5h']
+                self.assertAlmostEqual(result['quota_used_pct'], used)
+                self.assertEqual((result['pace_ratio'], result['pace_status']), (ratio, status))
+
     def test_gateway(self):
         raw = {'metrics': {'a': {'': dict(other_errors=8), 'm': dict(success=2, input_tokens=60,
                                                        provider_rate_limited_429=1, other_errors=1)}}}

@@ -50,14 +50,17 @@ def compute_pace_metrics(paid_pools: list[dict[str, Any]], now: datetime) -> dic
         for b in pool.get('buckets') or []:
             window = b.get('window')
             reset = parse_dt(b.get('reset_utc'))
-            pct = b.get('effective_pct')
+            raw = b.get('remaining_pct')
+            eff = b.get('effective_pct')
+            pct = raw if raw is not None else eff
             if b.get('stale') or not reset or reset <= now or window not in _WINDOW or pct is None:
                 continue
+            headroom = eff if eff is not None else pct
             remaining = (reset - now).total_seconds()
             elapsed = max(0., 100 * (1 - remaining / _WINDOW[window]))
             used = 100 - pct
             ratio = round(used / max(1., elapsed), 2)
-            status = ('critical' if pct <= 10 or ratio >= 1.5 else 'over' if ratio > 1.15
+            status = ('critical' if headroom <= 10 or ratio >= 1.5 else 'over' if ratio > 1.15
                       else 'on_pace' if ratio >= .75 else 'under')
             result[pool['pool'] + '|' + window] = dict(remaining_s=remaining, window_elapsed_pct=elapsed,
                 quota_used_pct=used, pace_ratio=ratio, pace_status=status)
